@@ -799,9 +799,9 @@ static void gco_look(JSRuntime *rt, int age)
     }
     if (age == 1)
         rt->gco.late = dead > n / 8;
+    rt->gco.pass[age] = dead > (age == 0 ? n / 64 : n / 16) ? 0 : min_int(rt->gco.pass[age] * 2 + 1, rt->gco.late || rt->gco.hidden ? GCO_PASS : GCO_PASS_MOST);
+    rt->gco.passes[age] = rt->gco.pass[age];
     if (age == 0) {                     /* y_site_eval */
-        rt->gco.pass = dead > n / 64 ? 0 : min_int(rt->gco.pass * 2 + 1, rt->gco.late || rt->gco.hidden ? GCO_PASS : GCO_PASS_MOST);
-        rt->gco.passes = rt->gco.pass;
         if (dead > n / 4)
             rt->gco.die = true;
         else if (dead < n / 16)
@@ -891,9 +891,9 @@ static void gco_in_reconcile(JSRuntime *rt)
             age++;
             continue;
         }
-        if (age == 0 && rt->gco.passes != 0 && !rt->gco.fixed && !gcp_small) {
-            rt->gco.passes--;
-            gco_skip(rt, 0);
+        if (rt->gco.passes[age] != 0 && !rt->gco.fixed && !gcp_small) {
+            rt->gco.passes[age]--;
+            gco_skip(rt, age);
             continue;
         }
         if (rt->gcp.on && (whole ? js_cycles() >= own : gcp_over(rt))) {
