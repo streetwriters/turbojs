@@ -479,6 +479,13 @@ if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND NOT MSVC AND NOT QJS_SMALL AND NOT QJ
         target_compile_options(qjs PRIVATE "$<$<CONFIG:Release>:SHELL:-mllvm -inline-threshold=150>")
     endif()
 endif()
+if(APPLE AND CMAKE_C_COMPILER_ID MATCHES "Clang" AND NOT QJS_SMALL)
+    # Apple's Clang makes calls of short sequences that are found more than once, in the functions that run most too.
+    check_c_compiler_flag("-mno-outline" QJS_HAVE_NO_OUTLINE)
+    if(QJS_HAVE_NO_OUTLINE)
+        target_compile_options(qjs PRIVATE "$<$<CONFIG:Release>:-mno-outline>")
+    endif()
+endif()
 if(CMAKE_C_COMPILER_ID MATCHES "Clang" AND NOT MSVC)
     # the functions of `std` and `os` wait for the system, not for the processor
     set_property(SOURCE quickjs-libc.c APPEND PROPERTY COMPILE_OPTIONS "$<$<CONFIG:Release>:-Os>")
