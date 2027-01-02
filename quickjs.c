@@ -21745,7 +21745,8 @@ static void js_drc_reconcile_for(JSRuntime *rt, uint64_t cycles)
     /* The parked values are drained and the registers are pinned: if the heap has grown past the collection threshold, collect cycles here, while the
        recent allocations are still in cache, instead of waiting for an allocation that goes through the slow path (compiled code that allocates from
        the nursery never does). */
-    if (unlikely(rt->malloc_state.malloc_size > rt->malloc_gc_threshold) && !rt->gc_deferred && !(rt->gcp.on && (gcp_busy(rt) || gcp_over(rt))) && js_gc_admit(rt)) {
+    if (unlikely(rt->malloc_state.malloc_size > rt->malloc_gc_threshold) && !rt->gc_deferred && !(rt->gcp.on ? gcp_busy(rt) || gcp_over(rt) : rt->nursery != NULL && rt->nursery->kept_n != 0) &&
+        js_gc_admit(rt)) {
         GC_STAT_COUNT(gc_trig[3]);
         js_gc_auto_pinned(rt);
     }
@@ -21780,7 +21781,8 @@ static void js_drc_reconcile(JSRuntime *rt) { js_drc_reconcile_for(rt, rt->gcp.s
 static void js_drc_reconcile_some(JSRuntime *rt, uint64_t cycles)
 {
     if (rt->nursery != NULL)
-        rt->nursery->may_keep = !rt->gcp.rests;       /* a program that waits gives back all it can */
+        /* a program that waits gives back all it can, and a collection in one stop needs every object counted */
+        rt->nursery->may_keep = !rt->gcp.rests && (rt->gcp.on || rt->malloc_state.malloc_size <= rt->malloc_gc_threshold);
     js_drc_reconcile_for(rt, cycles);
     if (rt->nursery != NULL)
         rt->nursery->may_keep = false;
