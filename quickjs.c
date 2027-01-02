@@ -23975,6 +23975,7 @@ static void js_gc_by_age(JSRuntime *rt)
     size_t size = rt->malloc_state.malloc_size;
 
     rt->gc_pending = false;
+    rt->gco.made += js_gc_external_grown(rt);           /* the next reconcile looks at what holds it */
     if (js_gc_full_due(rt))
         rt->gc_need_full = true;
     js_gc_rearm_pace(rt, size, size);

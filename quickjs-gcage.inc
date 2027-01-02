@@ -953,7 +953,7 @@ static void gco_in_reconcile(JSRuntime *rt)
     }
     rt->gco.waited = false;
 #if QJS_EMBED
-    if (looked != 0)
+    if (looked != 0 && rt->gcp.on)      /* without pieces nobody is told of looks */
         js_embed_collected(rt, false, js__hrtime_ns() - (js_cycles() - from) / 3, js_cycles() - from);
 #endif
     /* What was made old of late lives: to look at all of it would be long stops for nothing. It counts as old, where the search of the whole heap finds what dies. */
