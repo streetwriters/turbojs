@@ -3,6 +3,9 @@
  * there under QJS_EMBED.
  */
 
+#if QJS_SHAPE32
+_Static_assert(QJS_SHAPE_BASE == JS_LOW_BASE, "quickjs-embed.h finds the shape");
+#endif
 #if QJS_HEAD8
 _Static_assert(offsetof(JSShape, class_id) == QJS_SHAPE_CLASS_ID_OFFSET && JS_HEAD_SHAPE == 0x0fffffe0u && offsetof(JSObjHead, rc) == 4, "and of its shape");
 #elif QJS_SHAPE32

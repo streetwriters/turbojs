@@ -12,6 +12,12 @@
 
 /* ---- shapes ---- */
 
+/* `r` has the 32 bits that are kept of an address: all of it */
+static inline void low_address(L *l, int r)
+{
+    if (l->lay->low_bit != 0)
+        ja_setbit(&l->A, r, l->lay->low_bit);
+}
 #define OB_SHAPE_SIZE (lay->shape32 ? JSZ_32 : JSZ_64)
 /* What the object has of its shape's address, for cmp_shape */
 static inline void ob_shape_word(L *l, int d, int o)
@@ -27,8 +33,7 @@ static inline void ob_shape(L *l, int d, int o)
     OB(l);
 
     ob_shape_word(l, d, o);
-    if (lay->shape_bit != 0)
-        ja_setbit(A, d, lay->shape_bit);
+    low_address(l, d);
 }
 /* Of an object without any of the flags. Takes the first scratch register. */
 static void ob_set_shape(L *l, int o, uint64_t sh)
@@ -262,6 +267,7 @@ static void ob_is_array(L *l, int o, int odd)
         ja_ld(A, JSZ_32, JR_S0, o, lay->off_shape);
         ja_opi(A, JA_AND, 0, JR_S1, JR_S0, (int32_t)lay->shape_mask);
         ja_opi(A, JA_AND, 0, JR_S0, JR_S0, (int32_t)mask);
+        low_address(l, JR_S1);
         ja_ld(A, JSZ_16, JR_S1, JR_S1, lay->off_class);
         ja_opi(A, JA_SHL, 0, JR_S1, JR_S1, 8);
         ja_op(A, JA_OR, 0, JR_S0, JR_S0, JR_S1);
@@ -331,6 +337,8 @@ static inline void cell_shape(L *l, int c, int s, uint32_t cls, uint64_t word)
     int t = s == JR_S0 ? JR_S1 : JR_S0;
 
     if (lay->one_head) {
+        if (lay->low_bit != 0)
+            ja_mov32(A, s, s);
         ja_movi(A, t, lay->y_head[cls] | word);
         ja_op(A, JA_OR, 1, t, t, s);
         ja_st(A, JSZ_64, t, c, 0);
@@ -344,6 +352,8 @@ static inline void cell_shape_site(L *l, int c, int s, uint32_t cls, int no)
     OB(l);
 
     ja_opi(A, JA_SHL, 1, no, no, 48);
+    if (lay->low_bit != 0)
+        ja_mov32(A, s, s);
     ja_op(A, JA_OR, 1, no, no, s);
     ja_movi(A, JR_S1, lay->y_head[cls]);
     ja_op(A, JA_OR, 1, no, no, JR_S1);

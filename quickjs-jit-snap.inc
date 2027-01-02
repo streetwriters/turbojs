@@ -64,6 +64,8 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
     }
     l->dec = dec;
     jj_decode_init(l, dec);
+    static_assert((JS_LOW_BASE & (JS_LOW_BASE - 1)) == 0 && (!QJS_FIELD4 || JJ_LOW_BASE == JS_LOW_BASE), "one bit");
+    l->low_bit = JS_LOW_BASE != 0 ? ctz64(JS_LOW_BASE | (uint64_t)1 << 63) : 0;
 #if QJS_HEAD8
     l->one_head = l->shape32 = l->small_head = 1;
     l->off_shape = l->off_flags = l->off_fast_byte = -(int32_t)sizeof(JSObjHead);
@@ -90,8 +92,6 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
 #else
     l->off_shape = offsetof(JSObject, shape_);
     l->shape32 = sizeof(((JSObject *)0)->shape_) == 4;
-    static_assert((JS_SHAPE_BASE & (JS_SHAPE_BASE - 1)) == 0, "one bit");
-    l->shape_bit = JS_SHAPE_BASE != 0 ? ctz64(JS_SHAPE_BASE | (uint64_t)1 << 63) : 0;
     l->small_head = QJS_SMALL_HEAD;
 #if QJS_SMALL_HEAD
     l->off_class = offsetof(JSShape, class_id);

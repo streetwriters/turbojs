@@ -1,4 +1,4 @@
-/* The memory of shapes, with QJS_SHAPE32: one area of the process in the 4 GB from JS_SHAPE_BASE, so that the address of a shape fits into the 32 bits an object has for it.
+/* The memory of shapes, with QJS_SHAPE32: one area of the process in the 4 GB from JS_LOW_BASE, so that the address of a shape fits into the 32 bits an object has for it.
 
    The area is only reserved: a page takes memory once something was written to it. Blocks are cut from it one after the other, in sizes that are a multiple of 32
    up to SM_SMALL and powers of two above, and a freed one waits in the list of its size. The runtimes of a process share the area, so there is a lock. */
@@ -43,11 +43,11 @@ static void js_shape_mem_init(void)
 
     for (at = SM_FIRST; at <= 0xc0000000; at += 0x10000000) {
 #endif
-        void *p = mmap((void *)(uintptr_t)(JS_SHAPE_BASE + at), size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
+        void *p = mmap((void *)(uintptr_t)(JS_LOW_BASE + at), size, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_NORESERVE | MAP_FIXED_NOREPLACE, -1, 0);
 
         if (p == MAP_FAILED)
             continue;
-        if ((uintptr_t)p >= JS_SHAPE_BASE + SM_FIRST && (uintptr_t)p + size <= JS_SHAPE_BASE + SM_END) {
+        if ((uintptr_t)p >= JS_LOW_BASE + SM_FIRST && (uintptr_t)p + size <= JS_LOW_BASE + SM_END) {
             js_shape_mem.base = js_shape_mem.next = p;
             js_shape_mem.end = js_shape_mem.base + size;
             return;

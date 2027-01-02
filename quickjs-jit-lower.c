@@ -896,6 +896,9 @@ static void tag_of(L *l, int d, int v);
 
 /* ---- properties of 32 bits (JJ_NARROW) ---- */
 
+/* The upper half of a reference with that tag that has a word */
+#define LOW_TOP(tag) ((int32_t)((uint32_t)(tag) << 16 | (uint32_t)(JJ_LOW_BASE >> 32)))
+
 /* Where one is, from the object or from the address of those of one that has outgrown its block */
 static int32_t word_at(const L *l, uint32_t aux)
 {
@@ -951,6 +954,7 @@ static void word_from_tag(L *l, int t, int v, uint32_t done)
         ja_opi(A, JA_XOR, 0, JR_S0, JR_S0, -1);
         ja_opi(A, JA_ADD, 0, JR_S0, JR_S0, 11);
         ja_op(A, JA_OR, 0, JR_S0, JR_S0, v);
+        low_address(l, JR_S0);
     }
 }
 /* The register with the word of the value in register `v`, which fits: `v` or the first scratch register, which `v` may only be when it is an int, an object or a word. */
@@ -983,7 +987,7 @@ static int word_from(L *l, const JNode *x, int v)
     if (t & JT_OBJ) {
         ja_cmpi(A, 0, JR_S0, JJ_TAG_OBJECT);
         ja_jcc(A, JCC_NE, w.in);
-        ja_mov32(A, JR_S0, v);
+        ja_mov(A, JR_S0, v);
     } else if (t & JT_INT) {
         ja_cmpi(A, 0, JR_S0, JJ_TAG_INT);
         ja_jcc(A, JCC_NE, w.in);
@@ -1076,7 +1080,7 @@ static void check_word(L *l, uint32_t n, uint32_t ex)
     v = gp(l, n, JR_S1);
     if (x->rep == R_OBJ) {
         ja_opi(A, JA_SHR, 1, JR_S0, v, 32);
-        ja_cmpi(A, 0, JR_S0, 0);
+        ja_cmpi(A, 0, JR_S0, LOW_TOP(JJ_TAG_OBJECT));
         ja_jcc(A, JCC_NE, ex);
         return;
     }
@@ -1084,7 +1088,7 @@ static void check_word(L *l, uint32_t n, uint32_t ex)
     if ((t & ~JT_INT) != 0)
         ja_opi(A, JA_SHR, 1, JR_S0, v, 32);
     if (t & JT_OBJ) {
-        ja_cmpi(A, 0, JR_S0, JJ_TAG_OBJECT << 16);
+        ja_cmpi(A, 0, JR_S0, LOW_TOP(JJ_TAG_OBJECT));
         ja_jcc(A, JCC_EQ, ok);
     }
     if (t & JT_INT) {
@@ -1104,9 +1108,9 @@ static void check_word(L *l, uint32_t n, uint32_t ex)
         uint32_t text = ja_label(A);
 
         next = ja_label(A);
-        ja_cmpi(A, 0, JR_S0, JJ_TAG_STRING << 16);
+        ja_cmpi(A, 0, JR_S0, LOW_TOP(JJ_TAG_STRING));
         ja_jcc(A, JCC_EQ, text);
-        ja_cmpi(A, 0, JR_S0, JJ_TAG_ROPE << 16);
+        ja_cmpi(A, 0, JR_S0, LOW_TOP(JJ_TAG_ROPE));
         ja_jcc(A, JCC_NE, next);
         ja_bind(A, text);
         ja_tsti(A, v, 7);
@@ -1137,6 +1141,8 @@ static void word_rest(L *l, int r, int t, uint32_t done)
     ja_op(A, JA_OR, 1, r, r, t);
     ja_jmp(A, done);
     ja_bind(A, more);
+    if (l->lay->low_bit != 0)
+        ja_mov32(A, r, r);              /* jit_word_more has the bit */
     ja_opi(A, JA_AND, 0, t, r, 63);
     ja_addx(A, r, JR_CTX, t, l->lay->off_ctx_more);
     ja_jmp(A, done);
@@ -1145,6 +1151,7 @@ static void word_value(L *l, int r, int t)
 {
     const uint32_t done = ja_label(&l->A);
 
+    low_address(l, r);
     ja_tsti(&l->A, r, 7);
     ja_jcc(&l->A, JCC_EQ, done);
     word_rest(l, r, t, done);
@@ -1302,7 +1309,7 @@ static int emit_new(L *l, uint32_t n, uint32_t slow, int empty)
         load_const(l, val, sh, 1);
         cell_shape(l, t[1], val, cls, 0);
     } else if (!input->link) {
-        ja_movi(A, val, lay->y_head[cls] | (uint64_t)no << 48 | sh);
+        ja_movi(A, val, lay->y_head[cls] | (uint64_t)no << 48 | (uint32_t)sh);
         ja_st(A, JSZ_64, val, t[1], 0);
     } else {
         if (empty)
@@ -3372,11 +3379,11 @@ static void words_differ(L *l, LCold *c, const JNode *x)
     int b;
 
     /* a string has 2 in the lowest three bits, one made of parts has 4 */
-    ja_opi(A, JA_SUB, 0, JR_S0, a, 2);
+    ja_opi(A, JA_SUB, l->lay->low_bit != 0, JR_S0, a, 2);
     ja_tsti(A, JR_S0, 5);
     ja_jcc(A, JCC_NE, not_same);
     b = gp(l, x->in[1], JR_S1);
-    ja_opi(A, JA_SUB, 0, JR_S1, b, 2);
+    ja_opi(A, JA_SUB, l->lay->low_bit != 0, JR_S1, b, 2);
     ja_tsti(A, JR_S1, 5);
     ja_jcc(A, JCC_NE, not_same);
     if (d >= 0 && d != a && d != b && d != JR_S0 && d != JR_S1) {
@@ -3425,11 +3432,12 @@ static void emit_cold(L *l, LCold *c)
 
         if (may & JT_STR) {
             next = ja_label(A);
-            ja_cmpi(A, 0, JR_S0, JJ_TAG_STRING << 16);
+            ja_cmpi(A, 0, JR_S0, LOW_TOP(JJ_TAG_STRING));
             ja_jcc(A, JCC_NE, next);
             ja_tsti(A, v, 7);
             ja_jcc(A, JCC_NE, c->exit);
             ja_opi(A, JA_ADD, 0, c->dst, v, 2);
+            low_address(l, c->dst);
             ja_jmp(A, c->back);
             ja_bind(A, next);
         }
@@ -3456,11 +3464,12 @@ static void emit_cold(L *l, LCold *c)
             ja_bind(A, next);
         }
         if (may & JT_STR) {
-            ja_cmpi(A, 0, JR_S0, (int32_t)((uint32_t)(JJ_TAG_ROPE - less) << 16));
+            ja_cmpi(A, 0, JR_S0, LOW_TOP(JJ_TAG_ROPE - less));
             ja_jcc(A, JCC_NE, c->exit);
             ja_tsti(A, v, 7);
             ja_jcc(A, JCC_NE, c->exit);
             ja_opi(A, JA_ADD, 0, c->dst, v, 4);
+            low_address(l, c->dst);
             ja_jmp(A, c->back);
         } else {
             ja_jmp(A, c->exit);
@@ -3900,7 +3909,7 @@ static void untag(L *l, int d, int v, const JNode *x)
         return;
     }
     if (x != NULL && x->rep == R_WORD) {
-        ja_opi(&l->A, JA_AND, 0, d, v, -8);
+        ja_opi(&l->A, JA_AND, l->lay->low_bit != 0, d, v, -8);
         return;
     }
 #if JJ_X64
@@ -4066,7 +4075,7 @@ static void counted_store(L *l, uint32_t n, int o, int v, int old, int idx, int3
         ja_cmp(A, 1, old, v);
         ja_jcc(A, JCC_EQ, stored);
     } else if (maybe && !cval && (val->rep == R_WORD || val->rep == R_OBJ)) {
-        ja_cmp(A, 1, old, v);               /* both have nothing in the upper half that the other may not have */
+        ja_cmp(A, 0, old, v);               /* the upper half is the same, or does not matter */
         ja_jcc(A, JCC_EQ, stored);
     }
     if (!maybe && narrow)
@@ -4125,9 +4134,10 @@ static void counted_store(L *l, uint32_t n, int o, int v, int old, int idx, int3
         word_free(l, old, o_ok);
     else if (maybe)
         if_free(l, old, o_ok);
-    if (narrow)
+    if (narrow) {
         ja_opi(A, JA_AND, 0, old, old, -8);
-    else
+        low_address(l, old);
+    } else
         untag(l, old, old, NULL);
 #if JJ_X64
     rc_cmp(l, old, 1);
@@ -5584,9 +5594,9 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
             ok = c->back;
             ja_opi(A, JA_SHR, 1, JR_S0, a, 32);
             if ((may & JT_OBJ) || !(may & JT_INT)) {
-                ja_cmpi(A, 0, JR_S0, 0);
+                ja_cmpi(A, 0, JR_S0, LOW_TOP(JJ_TAG_OBJECT));
                 ja_jcc(A, JCC_NE, c->in);
-                ja_mov32(A, d, a);
+                ja_mov(A, d, a);
             } else {
                 ja_cmpi(A, 0, JR_S0, JJ_TAG_INT << 16);
                 ja_jcc(A, JCC_NE, c->in);
@@ -6478,6 +6488,8 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         d = gdst(l, n, JR_S0);
         if (x->rep == R_WORD) {
             ja_ld(A, JSZ_32, d, a, word_at(l, x->aux));
+            if (x->type & JT_COUNTED)
+                low_address(l, d);
             gput(l, n, d);
             break;
         }
@@ -6490,6 +6502,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
             ok = c->back;
             ex = c->in;
             ja_ld(A, JSZ_32, d, a, word_at(l, x->aux));
+            low_address(l, d);
             ja_tsti(A, d, 7);
             ja_jcc(A, JCC_NE, ex);
             ja_bind(A, ok);
@@ -7036,6 +7049,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
                 ja_jcc(A, JCC_NE, ex);
                 d = gdst(l, n, JR_S0);
                 ja_ld(A, JSZ_32, d, a, word_at(l, x->aux));
+                low_address(l, d);
                 gput(l, n, d);
                 break;
             }
@@ -7046,6 +7060,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
                 ja_jcc(A, JCC_NE, ex);
                 d = gdst(l, n, JR_S0);
                 ja_mov(A, d, JR_S0);
+                low_address(l, d);
                 gput(l, n, d);
                 break;
             }
@@ -7907,14 +7922,14 @@ static void shared_word_store(LShared *h, int o, int v)
     tag_of(l, JR_S0, v);
     ja_cmpi(A, 0, JR_S0, JJ_TAG_OBJECT);
     ja_jcc(A, JCC_NE, conv);
-    ja_mov32(A, t, v);
+    ja_mov(A, t, v);
     ja_bind(A, have);
     ja_cmpm32(A, t, JR_S1, 0);
     ja_jcc(A, JCC_EQ, done);
     rc_cmp(l, o, 0);                    /* the fields of a nursery object hold no counts */
     ja_jcc(A, JCC_LT, store);
     word_free(l, t, v_ok);
-    ja_opi(A, JA_AND, 0, JR_S0, t, -8);
+    ja_opi(A, JA_AND, lay->low_bit != 0, JR_S0, t, -8);
     if (lay->one_head) {
         rc_step(l, JR_S0, 0);
         ja_jcc(A, JCC_S, note);
@@ -7929,6 +7944,7 @@ static void shared_word_store(LShared *h, int o, int v)
     ja_ld(A, JSZ_32, JR_S0, JR_S1, 0);
     word_free(l, JR_S0, store);
     ja_opi(A, JA_AND, 0, JR_S0, JR_S0, -8);
+    low_address(l, JR_S0);
     rc_cmp(l, JR_S0, 1);
     ja_jcc(A, JCC_BE, last);
     ja_bind(A, less);
@@ -7941,7 +7957,7 @@ static void shared_word_store(LShared *h, int o, int v)
     ja_bind(A, conv);
     word_from_tag(l, JT_INT | JT_BOOL | JT_NULL | JT_UNDEF | JT_UNINIT | JT_STR, v, made);
     ja_bind(A, made);
-    ja_mov32(A, t, JR_S0);
+    ja_mov(A, t, JR_S0);
     ja_jmp(A, have);
     ja_bind(A, note);
     ja_call_mem(A, JR_CTX, lay->off_ctx_keep + 8 * JSK_NOTE);

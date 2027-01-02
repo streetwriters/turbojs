@@ -169,7 +169,7 @@ static inline int jj_word(uint64_t v, uint32_t *w)
     }
     if (tag == JJ_TAG_OBJECT || tag == JJ_TAG_ROPE || tag == JJ_TAG_STRING) {
         *w = (uint32_t)v | (tag == JJ_TAG_OBJECT ? 0 : tag == JJ_TAG_STRING ? 2 : 4);
-        return (v & 0xffff00000007ull) == 0;
+        return (v & 0xffff00000007ull) == JJ_LOW_BASE;
     }
     *w = (tag - JJ_TAG_BOOL) << 4 | ((uint32_t)v & 1) << 3 | 6;
     return tag >= JJ_TAG_BOOL && tag <= JJ_TAG_UNINIT;
@@ -434,7 +434,7 @@ typedef struct JJLayout {
     uint8_t narrow[256];
     uint32_t atom_length, atom_done, atom_value;    /* the names `length`, `done` and `value` */
     int32_t off_shape, shape32, small_head, off_bsi, off_class, off_flags, off_rc, off_parked, parked_bit, more_bit, off_fast_byte;
-    int32_t shape_bit;                          /* the one bit that the shape's address has above the 32 that an object has of it, or 0 */
+    int32_t low_bit;                            /* the one bit that an address has above the 32 that are kept of it, a shape's and with QJS_FIELD4 a value's; or 0 */
     int32_t one_head;                           /* the shape's address is in one word with the flags, in front of the object, and the class is the shape's */
     uint32_t shape_mask, arr_head;              /* the address in that word; the whole word of most arrays */
     int32_t off_shape_dda, off_chunk_stride;    /* the size of the blocks in a chunk of the nursery */
@@ -593,7 +593,7 @@ static inline bool jit_cancelled(const JJInput *in) { return __atomic_load_n(&in
 
 /* ---- graph ---- */
 enum { R_NONE, R_TAG, R_I32, R_F64, R_BOOL, R_OBJ, R_PTR, R_VEC /* 16 bytes: four ints or two doubles */ };
-#define R_WORD 9                    /* a property of 32 bits as it is in the object (JJ_NARROW); that of an object is its value, too */
+#define R_WORD 9                    /* a property of 32 bits as it is in the object (JJ_NARROW). In a register that of a reference has JJLayout.low_bit, too: that of an object is its value */
 #if QJS_WASM
 #define R_F32 8                     /* only in the graphs of WebAssembly functions */
 #define JJ_IS_FP(rep) ((rep) == R_F64 || (rep) == R_F32 || (rep) == R_VEC)

@@ -49,6 +49,14 @@
 #ifndef QJS_FIELD4
 #define QJS_FIELD4 0
 #endif
+/* JS_LOW_BASE in quickjs.c */
+#if !QJS_FIELD4 || !defined(__APPLE__)
+#define JJ_LOW_BASE 0ull
+#elif defined(__aarch64__)
+#define JJ_LOW_BASE 0x8000000000ull
+#else
+#define JJ_LOW_BASE 0x400000000000ull
+#endif
 
 /* Modules are only interpreted although there is a JIT, which then compiles JavaScript alone. What is kept of a module comes from the runtime's
    allocator as in a build without the compiler. */

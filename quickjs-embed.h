@@ -152,14 +152,22 @@ static inline bool qjs_is_object(JSValueConst v)
     return JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT;
 #endif
 }
+/* What the 32 bits are added to that an object has for its shape */
+#if !defined(__APPLE__)
+#define QJS_SHAPE_BASE 0
+#elif defined(__aarch64__)
+#define QJS_SHAPE_BASE 0x8000000000u
+#else
+#define QJS_SHAPE_BASE 0x400000000000u
+#endif
 static inline unsigned qjs_class_id(JSValueConst obj)
 {
 #if defined(QJS_HEAD8) && QJS_HEAD8
-    const uintptr_t shape = ((const uint32_t *)(uintptr_t)obj)[-2] & 0x0fffffe0u;
+    const uintptr_t shape = (((const uint32_t *)(uintptr_t)obj)[-2] & 0x0fffffe0u) | QJS_SHAPE_BASE;
 
     return *(const uint16_t *)(shape + QJS_SHAPE_CLASS_ID_OFFSET);
 #elif defined(QJS_SHAPE32) && QJS_SHAPE32
-    const uintptr_t shape = ((const uint32_t *)JS_VALUE_GET_PTR(obj))[1];
+    const uintptr_t shape = ((const uint32_t *)JS_VALUE_GET_PTR(obj))[1] | QJS_SHAPE_BASE;
 
     return *(const uint16_t *)(shape + QJS_SHAPE_CLASS_ID_OFFSET);
 #else

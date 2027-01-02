@@ -583,7 +583,7 @@ typedef struct JSMallocState {
 #endif
 #endif
 /* An object takes 16 bytes and its properties, the header of its block included, where the two below are on:
-   it names its shape by 32 bits: shapes lie in an area of their own in the lower 4 GB, on macOS in the 4 GB from Y_BASE (quickjs-shapemem.inc); and its flags take 32 bits: its class is that
+   it names its shape by 32 bits: shapes lie in an area of their own in the 4 GB from JS_LOW_BASE (quickjs-shapemem.inc); and its flags take 32 bits: its class is that
    of its shape, and the room for properties follows from the size of its block. With AddressSanitizer a block does not know its size. Hosts of QJS_EMBED have to
    know the layout: their build says it. */
 #ifndef QJS_HEAD8
@@ -606,32 +606,39 @@ typedef struct JSMallocState {
 #endif
 /* QJS_HEAD8: what an object has besides its properties are the 8 bytes in front of it, which other blocks have from the allocator: its shape with the flags, its
    reference count in 16 bits, and what the collector notes (JSObjHead). */
-#if QJS_HEAD8 && (!QJS_SMALL_HEAD || !defined(__linux__) || UINTPTR_MAX <= UINT32_MAX)
-#error "QJS_HEAD8 needs QJS_SMALL_HEAD and a 64-bit Linux"
+#if defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)
+#define JS_HAVE_LOW (UINTPTR_MAX > UINT32_MAX)
+#else
+#define JS_HAVE_LOW 0
+#endif
+#if QJS_HEAD8 && (!QJS_SMALL_HEAD || !JS_HAVE_LOW)
+#error "QJS_HEAD8 needs QJS_SMALL_HEAD and a 64-bit Linux or macOS"
 #endif
 /* QJS_FIELD4: the fields of an ordinary object whose values all fit in 32 bits are words of that size (JS_NARROW): the small integers, the constants, and the
-   objects and texts, which lie in the lower 4 GB for it. The first value that does not fit gives the object fields of 8 bytes, as all others have. */
+   objects and texts, which lie in the 4 GB from JS_LOW_BASE for it. The first value that does not fit gives the object fields of 8 bytes, as all others have. */
 #ifndef QJS_FIELD4
 #define QJS_FIELD4 0
 #endif
-#if QJS_FIELD4 && (!QJS_SMALL_HEAD || !defined(__linux__) || UINTPTR_MAX <= UINT32_MAX || defined(__SANITIZE_ADDRESS__))
-#error "QJS_FIELD4 needs QJS_SMALL_HEAD and a 64-bit Linux, and does not go with AddressSanitizer"
+#if QJS_FIELD4 && (!QJS_SMALL_HEAD || !JS_HAVE_LOW || defined(__SANITIZE_ADDRESS__))
+#error "QJS_FIELD4 needs QJS_SMALL_HEAD and a 64-bit Linux or macOS, and does not go with AddressSanitizer"
+#endif
+/* Where the 4 GB begin in which 32 bits are enough for an address: 0, or one bit where a program has nothing below 4 GB. */
+#if !QJS_SHAPE32 || !defined(__APPLE__)
+#define JS_LOW_BASE 0ull
+#elif defined(__aarch64__)
+#define JS_LOW_BASE 0x8000000000ull     /* Apple's systems keep 0x1000000000 to 0x7000000000 for themselves */
+#else
+#define JS_LOW_BASE 0x400000000000ull
 #endif
 /* Where the nursery lies. */
-#if QJS_FIELD4
-#define Y_BASE 0x40000000ull
+#if QJS_FIELD4 || (QJS_HEAD8 && defined(__APPLE__))
+#define Y_BASE (JS_LOW_BASE + 0x40000000ull)
 #elif defined(__APPLE__) && defined(__aarch64__)
-#define Y_BASE 0x8000000000ull      /* Apple's systems keep 0x1000000000 to 0x7000000000 for themselves */
+#define Y_BASE 0x8000000000ull
 #elif defined(__aarch64__)
 #define Y_BASE 0x4000000000ull      /* many arm64 kernels, those of most Android phones among them, give a process addresses of 39 bits */
 #else
 #define Y_BASE 0x400000000000ull
-#endif
-/* What the 32 bits that an object has for its shape are added to. A program of Apple's has nothing below 4 GB. */
-#if QJS_SHAPE32 && defined(__APPLE__)
-#define JS_SHAPE_BASE Y_BASE
-#else
-#define JS_SHAPE_BASE 0ull
 #endif
 #define JS_ARENA_ALIGN             8
 #define JS_ARENA_SIZE              4096
@@ -790,12 +797,12 @@ static size_t om_usable(const void *p);
    large heap is reached through few address translations. A small heap stays in blocks of the backing allocator. Only with the default
    allocator: another one's embedder expects to see the memory. */
 /* QJS_GC_WORKER_ABLE: a second thread can look for garbage in cycles (quickjs-gcworker.inc). It reads the heap, so that comes from regions, which it knows. */
-#if defined(__APPLE__) && UINTPTR_MAX > UINT32_MAX && !JS_ARENA_LARGE_BLOCKS_ONLY && !QJS_EMBED
+#if defined(__APPLE__) && UINTPTR_MAX > UINT32_MAX && !JS_ARENA_LARGE_BLOCKS_ONLY && !QJS_EMBED && !QJS_HEAD8 && !QJS_FIELD4
 #define QJS_GC_WORKER_ABLE 1
 #else
 #define QJS_GC_WORKER_ABLE 0
 #endif
-#if (defined(__linux__) || QJS_GC_WORKER_ABLE) && !JS_ARENA_LARGE_BLOCKS_ONLY && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_MEMORY__)
+#if (defined(__linux__) || QJS_GC_WORKER_ABLE || QJS_HEAD8 || QJS_FIELD4) && !JS_ARENA_LARGE_BLOCKS_ONLY && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_MEMORY__)
 #define JS_ARENA_REGIONS 1
 #else
 #define JS_ARENA_REGIONS 0
@@ -3978,10 +3985,10 @@ struct JSObject {
 };
 /* What an object has, wherever its layout keeps it. */
 #if QJS_HEAD8
-#define JS_SHAPE(p) ((JSShape *)(uintptr_t)(js_head(p)->word & JS_HEAD_SHAPE))
+#define JS_SHAPE(p) ((JSShape *)(uintptr_t)(JS_LOW_BASE | (js_head(p)->word & JS_HEAD_SHAPE)))
 #define JS_SET_SHAPE(p, v) (js_head(p)->word = (js_head(p)->word & ~JS_HEAD_SHAPE) | (uint32_t)(uintptr_t)(v))
 #elif QJS_SHAPE32
-#define JS_SHAPE(p) ((JSShape *)(uintptr_t)(JS_SHAPE_BASE | (p)->shape_))
+#define JS_SHAPE(p) ((JSShape *)(uintptr_t)(JS_LOW_BASE | (p)->shape_))
 #define JS_SET_SHAPE(p, v) ((p)->shape_ = (uint32_t)(uintptr_t)(v))
 #else
 #define JS_SHAPE(p) ((p)->shape_)
@@ -4102,11 +4109,12 @@ static inline JSProperty *js_props(const JSObject *p)
 #endif
 #if QJS_FIELD4
 /* A field of 32 bits: an integer of 31 bits above a 1; else an address with the lowest three bits 0 for an object, 2 for a text and 4 for a rope; or 6, and
-   above it what is no reference: 16 times the tag's distance from that of a boolean, and 8 for true. With QJS_NAN_BOXING64 the word of an object is its value. */
+   above it what is no reference: 16 times the tag's distance from that of a boolean, and 8 for true. Of an address it has the lower half, the other one is that of
+   JS_LOW_BASE. With QJS_NAN_BOXING64 the word of an object is its value but for that. */
 #if QJS_NAN_BOXING64
 _Static_assert(JS_TAG_OBJECT == 0, "an object's value is its address");
 /* What makes a value of a word that is no integer, by its lowest six bits: an address has more above them, the others do not */
-#define W_REF(at) [(at) + 2] = ((uint64_t)JS_TAG_STRING << JS_NB64_TAG_BITS) - 2, [(at) + 4] = ((uint64_t)JS_TAG_STRING_ROPE << JS_NB64_TAG_BITS) - 4
+#define W_REF(at) [(at) + 2] = JS_LOW_BASE + ((uint64_t)JS_TAG_STRING << JS_NB64_TAG_BITS) - 2, [(at) + 4] = JS_LOW_BASE + ((uint64_t)JS_TAG_STRING_ROPE << JS_NB64_TAG_BITS) - 4
 #define W_IS(tag, v) [((tag) - JS_TAG_BOOL) << 4 | (v) << 3 | 6] = ((uint64_t)(tag) << JS_NB64_TAG_BITS | (v)) - (((tag) - JS_TAG_BOOL) << 4 | (v) << 3 | 6)
 static const uint64_t js_word_more[64] = {
     W_REF(0), W_REF(8), W_REF(16), W_REF(24), W_REF(32), W_REF(40), W_REF(48), W_REF(56),
@@ -4117,7 +4125,7 @@ static const uint64_t js_word_more[64] = {
 static inline __attribute__((always_inline)) JSValue js_word_value(uint32_t w)
 {
     if ((w & 7) == 0)
-        return w;
+        return JS_LOW_BASE | w;
     if (w & 1)
         return JS_MKVAL(JS_TAG_INT, (int32_t)w >> 1);
     return w + js_word_more[w & 63];
@@ -4126,7 +4134,7 @@ static inline __attribute__((always_inline)) bool js_value_word(JSValue v, uint3
 {
     const uint32_t tag = (uint32_t)(v >> JS_NB64_TAG_BITS);
 
-    if (v <= UINT32_MAX) {              /* an object */
+    if (v >> 32 == JS_LOW_BASE >> 32) {     /* an object */
         *w = (uint32_t)v;
         return true;
     }
@@ -4139,7 +4147,7 @@ static inline __attribute__((always_inline)) bool js_value_word(JSValue v, uint3
     }
     if (tag == JS_TAG_STRING || tag == JS_TAG_STRING_ROPE) {
         *w = (uint32_t)v | (tag == JS_TAG_STRING ? 2 : 4);
-        return (v & 0xffff00000007ull) == 0;
+        return (v & 0xffff00000007ull) == JS_LOW_BASE;
     }
     *w = (tag - JS_TAG_BOOL) << 4 | ((uint32_t)v & 1) << 3 | 6;
     return tag - JS_TAG_BOOL <= JS_TAG_UNINITIALIZED - JS_TAG_BOOL;
@@ -4172,9 +4180,9 @@ static inline __attribute__((always_inline)) JSValue js_word_value(uint32_t w)
 #endif
     }
     if ((w & 7) == 0)
-        return JS_MKPTR(JS_TAG_OBJECT, (void *)(uintptr_t)w);
+        return JS_MKPTR(JS_TAG_OBJECT, (void *)(uintptr_t)(JS_LOW_BASE | w));
     if (likely((w & 7) != 6))
-        return JS_MKPTR(of[w & 7], (void *)(uintptr_t)(w & ~7u));
+        return JS_MKPTR(of[w & 7], (void *)(uintptr_t)(JS_LOW_BASE | (w & ~7u)));
     return JS_MKVAL(JS_TAG_BOOL + (int)(w >> 4), w >> 3 & 1);
 }
 static inline __attribute__((always_inline)) bool js_value_word(JSValue v, uint32_t *w)
@@ -4189,7 +4197,7 @@ static inline __attribute__((always_inline)) bool js_value_word(JSValue v, uint3
         uintptr_t at = (uintptr_t)JS_VALUE_GET_PTR(v);
 
         *w = (uint32_t)at | (tag == JS_TAG_OBJECT ? 0 : tag == JS_TAG_STRING ? 2 : 4);
-        return at <= UINT32_MAX && (at & 7) == 0;
+        return (uint64_t)at >> 32 == JS_LOW_BASE >> 32 && (at & 7) == 0;
     }
     if (tag < JS_TAG_BOOL || tag > JS_TAG_UNINITIALIZED)
         return false;
@@ -5788,7 +5796,7 @@ static inline __attribute__((always_inline)) unsigned js_values4_counted(const J
 static inline __attribute__((always_inline)) JSValue js_word_ref(uint32_t w)
 {
 #if QJS_NAN_BOXING64
-    return likely((w & 7) == 0) ? (JSValue)w : w + js_word_more[w & 63];
+    return likely((w & 7) == 0) ? (JSValue)(JS_LOW_BASE | w) : w + js_word_more[w & 63];
 #else
     return js_word_value(w);
 #endif
@@ -5855,7 +5863,7 @@ static inline __attribute__((always_inline)) unsigned js_words4_refs(const uint3
         for (; kw_ < nw_; kw_++) { \
             const uint32_t w_ = ew_[kw_]; \
             if (!(w_ & 7)) { \
-                JSValue v = JS_MKPTR(JS_TAG_OBJECT, (void *)(uintptr_t)w_); \
+                JSValue v = JS_MKPTR(JS_TAG_OBJECT, (void *)(uintptr_t)(JS_LOW_BASE | w_)); \
                 __VA_ARGS__ \
             } else if ((bits) == 1 && !(w_ & 1) && w_ >= 64) { \
                 JSValue v = js_word_ref(w_); \
@@ -6401,10 +6409,10 @@ static void js_heap_note(const void *p, size_t size)
 #define JS_GONE_REGION(p, n) ((void)0)
 #endif
 
-#if QJS_GC_WORKER_ABLE
-#ifndef MADV_HUGEPAGE
+#if JS_ARENA_REGIONS && !defined(MADV_HUGEPAGE)
 #define MADV_HUGEPAGE MADV_NORMAL
 #endif
+#if QJS_GC_WORKER_ABLE
 /* The regions of all runtimes of the process */
 static struct { uint8_t lock; uintptr_t *v; uint32_t n, cap; uint32_t busy; void **late; uint32_t late_n, late_cap; } gcw_regions;
 static void gcw_regions_enter(void)
@@ -6496,7 +6504,7 @@ static void *js_region_low(void)
         void *at, *p;
 
         k = a + __atomic_fetch_add(&next, 1, __ATOMIC_RELAXED) % all;
-        at = (void *)((uintptr_t)(k < b ? k : k - b + c) * n);
+        at = (void *)(uintptr_t)(JS_LOW_BASE + (uint64_t)(k < b ? k : k - b + c) * n);
         p = mmap(at, n, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
         if (p == at)
             return js_region_told(p);
@@ -20073,7 +20081,7 @@ static inline __attribute__((always_inline)) void free_tree_ahead(const JSObject
                 const uint32_t w = js_words(c)[i];
 
                 if (!(w & 1) && w >= 64)
-                    __builtin_prefetch(js_rc((void *)(uintptr_t)(w & ~7u)), 1, 3);
+                    __builtin_prefetch(js_rc((void *)(uintptr_t)(JS_LOW_BASE | (w & ~7u))), 1, 3);
             }
         else
 #endif

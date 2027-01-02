@@ -32,12 +32,12 @@ static inline JSPlace jit_slot_at(JSObject *p, uint64_t off)
         return (JSPlace)(void *)((uint8_t *)p + (off & ~(uint64_t)7));
     return (JSPlace)(*(JSProperty **)(void *)((uint8_t *)p + (off & JJ_AWAY_FN ? sizeof(JSObject) : offsetof(JSObject, u))) + (off >> 3));
 }
-/* A new object that compiled code puts into another one without a look at its address: with QJS_FIELD4 that has to fit in 32 bits. */
+/* A new object that compiled code puts into another one without a look at its address: with QJS_FIELD4 that has to be one that 32 bits are enough for. */
 static JSValue jit_low(JSContext *ctx, JSValue v)
 {
 #if QJS_FIELD4
     /* a host that gives the memory itself gives it anywhere, and then no object has narrow fields */
-    if (unlikely(JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && (uintptr_t)JS_VALUE_GET_PTR(v) > UINT32_MAX && ctx->rt->arena_state.regions_on)) {
+    if (unlikely(JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && (uintptr_t)JS_VALUE_GET_PTR(v) >> 32 != JS_LOW_BASE >> 32 && ctx->rt->arena_state.regions_on)) {
         JS_FreeValue(ctx, v);
         return JS_ThrowOutOfMemory(ctx);
     }
@@ -3595,7 +3595,7 @@ static inline void jit_fill_new(JSRuntime *rt, JSValue *restrict dst, const JSVa
     }
 }
 #if QJS_FIELD4
-/* One of the values is an object above 4 GB: the new object is let go without them. */
+/* One of the values is an object that 32 bits are not enough for: the new object is let go without them. */
 static no_inline JSValue jit_fill_failed(JSContext *ctx, JSObject *p, const JSValue *w, uint32_t k, uint32_t m, bool counts)
 {
     uint32_t i;
@@ -3610,7 +3610,7 @@ static no_inline JSValue jit_fill_failed(JSContext *ctx, JSObject *p, const JSVa
 }
 #endif
 /* The fields of a new object that has words for them; what follows the `k` values at `w`, some of which may be words already, is undefined. Compiled code has looked at the values, except at
-   the address of an object that it made itself: false when one is above 4 GB. */
+   the address of an object that it made itself: false when 32 bits are not enough for one. */
 static inline __attribute__((always_inline)) bool jit_fill_narrow(JSRuntime *rt, JSObject *p, const JSValue *w, uint32_t k, uint32_t m, const bool counts)
 {
     uint64_t all = 0;
@@ -3627,7 +3627,7 @@ static inline __attribute__((always_inline)) bool jit_fill_narrow(JSRuntime *rt,
         if (!counts || (word & 1))
             continue;
         if (likely((word & 7) == 0)) {                  /* what it is decides once, and an object is the usual one */
-            void *c = (void *)(uintptr_t)word;
+            void *c = (void *)(uintptr_t)(JS_LOW_BASE | word);
 
             (void)js_dup(JS_MKPTR(JS_TAG_OBJECT, c));
             jit_unpark_last(rt, c);
@@ -3639,7 +3639,7 @@ static inline __attribute__((always_inline)) bool jit_fill_narrow(JSRuntime *rt,
     for (; i < m; i++)
         to[i] = none;
 #endif
-    return likely((all & 0xffff00000000ull) == 0);
+    return likely((all & (0xffff00000000ull & ~JS_LOW_BASE)) == 0);
 }
 static JSValue JJ_CC jh_new_filled(JSContext *ctx, JSShape *sh, uint64_t cap, JSValue *w, uint64_t n)
 {
