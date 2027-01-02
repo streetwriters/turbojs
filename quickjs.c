@@ -772,7 +772,13 @@ static size_t om_usable(const void *p);
 /* Arenas past the first JS_REGION_AFTER of a runtime are cut from 2 MB regions the kernel is asked to back with one huge page, so that a
    large heap is reached through few address translations. A small heap stays in blocks of the backing allocator. Only with the default
    allocator: another one's embedder expects to see the memory. */
-#if defined(__linux__) && !JS_ARENA_LARGE_BLOCKS_ONLY && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_MEMORY__)
+/* QJS_GC_WORKER_ABLE: a second thread can look for garbage in cycles (quickjs-gcworker.inc). It reads the heap, so that comes from regions, which it knows. */
+#if defined(__APPLE__) && UINTPTR_MAX > UINT32_MAX && !JS_ARENA_LARGE_BLOCKS_ONLY && !QJS_EMBED
+#define QJS_GC_WORKER_ABLE 1
+#else
+#define QJS_GC_WORKER_ABLE 0
+#endif
+#if (defined(__linux__) || QJS_GC_WORKER_ABLE) && !JS_ARENA_LARGE_BLOCKS_ONLY && !defined(__SANITIZE_THREAD__) && !defined(__SANITIZE_MEMORY__)
 #define JS_ARENA_REGIONS 1
 #else
 #define JS_ARENA_REGIONS 0
@@ -942,6 +948,7 @@ typedef struct GCOPlace {
 typedef struct GCOBox {
     uint32_t first, n;              /* the places of its cells: where they begin, or 0 if none is a member; and how many there are */
     uint32_t bits;                  /* where the bits of those that are members begin */
+    uint32_t stride, inv;           /* as in YSide, of the worker */
 } GCOBox;
 
 struct JSRuntime {
@@ -1168,6 +1175,7 @@ struct JSRuntime {
         GCNotes open;               /* what was made, or made old, since the last cohort was closed */
         GCNotes next;               /* what lives of those that are looked at */
         bool all;                   /* not all that is young has a number: the next search of the whole heap is for everything */
+        struct JSGCWorker *worker;
         GCOMember *member;          /* of the look */
         GCOPlace *place;            /* of all cells of their chunks and arenas */
         GCOBox *at;                 /* of each chunk, and of each arena after them */
@@ -6285,6 +6293,12 @@ static void js_arena_init(JSRuntime *rt)
     s->big_map[0] = s->big_map[1] = 0;
     memset(s->big_free, 0, sizeof(s->big_free));
     s->regions_on = rt->mf.js_malloc == js_def_malloc;
+#if QJS_GC_WORKER_ABLE
+    if (js_env("QJS_GC_WORKER") != NULL)
+        s->n_plain = JS_REGION_AFTER;           /* all of it can be read by the worker */
+    else
+        s->regions_on = false;
+#endif
 #endif
     for (i = 0; i < JS_ARENA_BLOCK_SIZE_COUNT; i++) {
         init_list_head(&s->arena_list[i]);
@@ -6377,10 +6391,80 @@ static void js_heap_note(const void *p, size_t size)
 #define JS_GONE_REGION(p, n) ((void)0)
 #endif
 
+#if QJS_GC_WORKER_ABLE
+#ifndef MADV_HUGEPAGE
+#define MADV_HUGEPAGE MADV_NORMAL
+#endif
+/* The regions of all runtimes of the process */
+static struct { uint8_t lock; uintptr_t *v; uint32_t n, cap; uint32_t busy; void **late; uint32_t late_n, late_cap; } gcw_regions;
+static void gcw_regions_enter(void)
+{
+    while (__atomic_test_and_set(&gcw_regions.lock, __ATOMIC_ACQUIRE))
+        ;
+}
+static void gcw_regions_leave(void) { __atomic_clear(&gcw_regions.lock, __ATOMIC_RELEASE); }
+static void gcw_region_new(void *p)
+{
+    gcw_regions_enter();
+    if (gcw_regions.n == gcw_regions.cap) {
+        uint32_t cap = gcw_regions.cap ? gcw_regions.cap * 2 : 64;
+        uintptr_t *v = realloc(gcw_regions.v, cap * sizeof(*v));
+
+        if (v != NULL) {
+            gcw_regions.v = v;
+            gcw_regions.cap = cap;
+        }
+    }
+    if (gcw_regions.n < gcw_regions.cap)        /* else what is in it counts as held from outside */
+        gcw_regions.v[gcw_regions.n++] = (uintptr_t)p;
+    gcw_regions_leave();
+}
+/* True: a worker may read it, and gcw_regions_idle gives it back */
+static bool gcw_region_gone(void *p)
+{
+    uint32_t i;
+    bool late = false;
+
+    gcw_regions_enter();
+    for (i = 0; i < gcw_regions.n; i++)
+        if (gcw_regions.v[i] == (uintptr_t)p) {
+            gcw_regions.v[i] = gcw_regions.v[--gcw_regions.n];
+            break;
+        }
+    if (gcw_regions.busy != 0) {
+        late = true;
+        if (gcw_regions.late_n == gcw_regions.late_cap) {
+            uint32_t cap = gcw_regions.late_cap ? gcw_regions.late_cap * 2 : 64;
+            void **v = realloc(gcw_regions.late, cap * sizeof(*v));
+
+            if (v != NULL) {
+                gcw_regions.late = v;
+                gcw_regions.late_cap = cap;
+            }
+        }
+        if (gcw_regions.late_n < gcw_regions.late_cap)
+            gcw_regions.late[gcw_regions.late_n++] = p;
+    }
+    gcw_regions_leave();
+    return late;
+}
+static void gcw_regions_idle(void)
+{
+    gcw_regions_enter();
+    if (--gcw_regions.busy == 0)
+        while (gcw_regions.late_n != 0)
+            munmap(gcw_regions.late[--gcw_regions.late_n], JS_REGION_SIZE);
+    gcw_regions_leave();
+}
+#endif
+
 #if QJS_HEAD8 || JS_ARENA_REGIONS
 #if JS_ARENA_REGIONS
 static inline void *js_region_told(void *p)
 {
+#if QJS_GC_WORKER_ABLE
+    gcw_region_new(p);
+#endif
 #ifdef JS_LEFT_REGION
     JS_LEFT_REGION(p, JS_REGION_SIZE);
 #endif
@@ -6446,6 +6530,10 @@ static void *js_region_map(void)
 static void js_region_unmap(void *p)
 {
 #if JS_ARENA_REGIONS
+#if QJS_GC_WORKER_ABLE
+    if (gcw_region_gone(p))
+        return;
+#endif
     JS_GONE_REGION(p, JS_REGION_SIZE);
     munmap(p, JS_REGION_SIZE);
 #else

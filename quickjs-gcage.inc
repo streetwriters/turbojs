@@ -23,6 +23,18 @@ static uint32_t gco_max_max = 200000;
 
 static int gco_dbg;
 
+#if QJS_GC_WORKER_ABLE
+static void gcw_begin(JSRuntime *rt);
+static void gcw_end(JSRuntime *rt);
+static void gcw_drop(JSRuntime *rt);
+static bool gcw_in_reconcile(JSRuntime *rt);
+#else
+#define gcw_begin(rt) ((void)0)
+#define gcw_end(rt) ((void)0)
+#define gcw_drop(rt) ((void)0)
+#define gcw_in_reconcile(rt) false
+#endif
+
 /* A cohort is done with. The next one can have its memory. */
 static void gco_retire(JSRuntime *rt, GCOCohort *c)
 {
@@ -39,6 +51,7 @@ static void gco_whole(JSRuntime *rt)
 
     if (!rt->gco.on)
         return;
+    gcw_drop(rt);
     for (i = 0; i < GCO_AGES; i++) {
         while (rt->gco.age[i].first != NULL) {
             GCOCohort *c = rt->gco.age[i].first;
@@ -57,6 +70,7 @@ static void gco_whole(JSRuntime *rt)
 static void gco_tables_free(JSRuntime *rt);
 static void gco_end(JSRuntime *rt)
 {
+    gcw_end(rt);
     gco_whole(rt);
     while (rt->gco.spare != NULL) {
         GCOCohort *c = rt->gco.spare;
@@ -677,8 +691,42 @@ static no_inline void gco_dead(JSRuntime *rt, uint32_t n, uint32_t other)
 /* So much has to be made old after a cohort of this age before it is looked at. */
 static inline uint64_t gco_need(JSRuntime *rt, int age) { return age == 0 ? rt->gco.wait : (uint64_t)rt->gco.wait * GCO_OLDER; }
 
-/* About gco.max objects of this age are looked at: the cohorts that are due, the oldest first. */
-static void gco_look(JSRuntime *rt, int age)
+/* When to look next, after `dead` of `n` were garbage */
+static void gco_pace(JSRuntime *rt, uint32_t n, uint32_t dead)
+{
+    size_t longest = min_int64(GCO_AGE_MAX, max_int64(GCO_AGE_MIN, js_old_size(rt) / 2));
+
+    if (rt->gco.fixed)
+        return;
+    /* To visit what lives is work for nothing: no more than about a quarter of it may be that, unless so much would pile up meanwhile. */
+    if (n - dead > n / 4)
+        rt->gco.wait += rt->gco.wait / 2;
+    else if (n - dead < n / 8)
+        rt->gco.wait -= rt->gco.wait / 16;
+    rt->gco.wait = max_int64(GCO_AGE_MIN, min_int64(rt->gco.wait, longest));
+}
+
+/* What a look at this age says about the next ones */
+static void gco_learn(JSRuntime *rt, int age, uint32_t n, uint32_t dead)
+{
+    if (age == 1)
+        rt->gco.late = dead > n / 8;
+    rt->gco.pass[age] = dead > (age == 0 ? n / 64 : n / 16) ? 0 : min_int(rt->gco.pass[age] * 2 + 1, rt->gco.late || rt->gco.hidden ? GCO_PASS : GCO_PASS_MOST);
+    rt->gco.passes[age] = rt->gco.pass[age];
+    if (age == 0) {                     /* y_site_eval */
+        if (dead > n / 4)
+            rt->gco.die = true;
+        else if (dead < n / 16)
+            rt->gco.die = false;
+        if (dead > n / 2)
+            rt->gco.soon = true;
+        else if (dead < n / 4)
+            rt->gco.soon = false;
+    }
+}
+
+/* About gco.max objects of this age are looked at: the cohorts that are due, the oldest first. At most about `most` of them. */
+static void gco_look(JSRuntime *rt, int age, uint32_t most)
 {
     GCOCohort *c;
     GCOMember *m;
@@ -696,7 +744,7 @@ static void gco_look(JSRuntime *rt, int age)
         return;
     /* With all that is younger, unless the time is short: of a cycle whose parts became old one after the other, all have to be there. */
     for (k = all ? 0 : age; k <= (uint32_t)age; k++) {
-        while ((all || rt->gco.n < max) && (c = rt->gco.age[k].first) != NULL && (k < (uint32_t)age || rt->gco.made - c->stamp >= gco_need(rt, age))) {
+        while (rt->gco.n < (all ? most : max) && (c = rt->gco.age[k].first) != NULL && (k < (uint32_t)age || rt->gco.made - c->stamp >= gco_need(rt, age))) {
             unseen |= c->unseen;
             if (!gco_enter(rt, &c->t))
                 gcr_lost(rt);           /* those that have no place are looked at with the whole heap */
@@ -807,30 +855,9 @@ static void gco_look(JSRuntime *rt, int age)
             gcr_lost(rt);
         }
     }
-    if (age == 1)
-        rt->gco.late = dead > n / 8;
-    rt->gco.pass[age] = dead > (age == 0 ? n / 64 : n / 16) ? 0 : min_int(rt->gco.pass[age] * 2 + 1, rt->gco.late || rt->gco.hidden ? GCO_PASS : GCO_PASS_MOST);
-    rt->gco.passes[age] = rt->gco.pass[age];
-    if (age == 0) {                     /* y_site_eval */
-        if (dead > n / 4)
-            rt->gco.die = true;
-        else if (dead < n / 16)
-            rt->gco.die = false;
-        if (dead > n / 2)
-            rt->gco.soon = true;
-        else if (dead < n / 4)
-            rt->gco.soon = false;
-    }
-    if ((all || age == 0) && !rt->gco.fixed) {
-        /* To visit what lives is work for nothing: no more than about a quarter of it may be that, unless so much would pile up meanwhile. */
-        size_t longest = min_int64(GCO_AGE_MAX, max_int64(GCO_AGE_MIN, js_old_size(rt) / 2));
-
-        if (live > n / 4)
-            rt->gco.wait += rt->gco.wait / 2;
-        else if (live < n / 8)
-            rt->gco.wait -= rt->gco.wait / 16;
-        rt->gco.wait = max_int64(GCO_AGE_MIN, min_int64(rt->gco.wait, longest));
-    }
+    gco_learn(rt, age, n, dead);
+    if (all || age == 0)
+        gco_pace(rt, n, dead);
     t = js_cycles() - t;
     rt->gco.st_t += t;
     rt->gco.st_look_t += t;
@@ -896,6 +923,8 @@ static void gco_in_reconcile(JSRuntime *rt)
     gco_close(rt);
     if (!gco_able(rt) || rt->gcp.ending)
         return;
+    if (gcw_in_reconcile(rt))
+        return;
     for (age = rt->gcp.on ? 0 : GCO_AGES - 1; (unsigned)age < GCO_AGES; ) {
         if ((behind = gco_behind(rt, age)) == 0) {
             age += rt->gcp.on ? 1 : -1;
@@ -916,7 +945,7 @@ static void gco_in_reconcile(JSRuntime *rt)
                 break;
         }
         seen = rt->gco.st_seen[age];
-        gco_look(rt, age);
+        gco_look(rt, age, UINT32_MAX);
         looked += (rt->gco.st_seen[age] - seen + 1) * 64;       /* about so many bytes */
     }
     rt->gco.waited = false;
@@ -948,6 +977,7 @@ static void gco_begin(JSRuntime *rt)
     if (js_env("GCO_MAXN")) gco_max_max = atoi(js_env("GCO_MAXN"));
     rt->gco.on = true;
     gco_whole(rt);                      /* what there is may be of any age */
+    gcw_begin(rt);
 }
 
 static void gco_note_stop(JSRuntime *rt, uint64_t t)
@@ -988,3 +1018,7 @@ static void gco_stats(JSRuntime *rt)
     fprintf(stderr, "gc ages: %.3f G cycles, longest %.2f ms, made old %.1f MB, wait %.1f MB, at most %u objects\n", (double)rt->gco.st_t / 1e9,
             (double)rt->gco.st_most / 3e6, (double)rt->gco.made / 1048576, (double)rt->gco.wait / 1048576, rt->gco.max);
 }
+
+#if QJS_GC_WORKER_ABLE
+#include "quickjs-gcworker.inc"
+#endif
