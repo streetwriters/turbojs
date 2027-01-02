@@ -630,6 +630,8 @@ typedef struct JSMallocState {
 #else
 #define JS_LOW_BASE 0x400000000000ull
 #endif
+/* ... and where shapes end in them with either of the two: below JS_HEAD_SHAPE, or before the objects */
+#define JS_SHAPES_END (QJS_HEAD8 ? 0x10000000u : 0x20000000u)
 /* Where the nursery lies. */
 #if QJS_FIELD4 || (QJS_HEAD8 && defined(__APPLE__))
 #define Y_BASE (JS_LOW_BASE + 0x40000000ull)
@@ -6497,7 +6499,7 @@ static inline void *js_region_told(void *p)
 static void *js_region_low(void)
 {
     static uint32_t next;
-    const uint32_t n = JS_REGION_SIZE, a = 0x10000000 / n, b = 0x40000000 / n, c = 0x84000000 / n, d = 0xffe00000 / n, all = b - a + (d - c);
+    const uint32_t n = JS_REGION_SIZE, a = JS_SHAPES_END / n, b = 0x40000000 / n, c = 0x84000000 / n, d = 0xffe00000 / n, all = b - a + (d - c);
     uint32_t i, k;
 
     for (i = 0; i < all; i++) {
