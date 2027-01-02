@@ -627,18 +627,21 @@ static void gco_drop_all(JSRuntime *rt, uint32_t n, JSFreeAcc *acc)
    reference left is parked or put aside for a later piece (js_free_value_rt_slow). */
 static no_inline void gco_free(JSRuntime *rt, uint32_t n)
 {
-    uint32_t i;
+    uint32_t i, k = 0;
 
     assert(rt->gc_shells == NULL || rt->gcp.phase >= GCP_FREE);
     rt->gc_phase = JS_GC_PHASE_REMOVE_CYCLES;
     rt->gcp.freeing = true;
-    for (i = 0; i < n; i++)
-        JS_SET_GC_MARK(gcr_where(rt, rt->gco.member[rt->gco.stk[i]].r), 1);
     for (i = 0; i < n; i++) {
         JSGCObjectHeader *p = gcr_where(rt, rt->gco.member[rt->gco.stk[i]].r);
 
-        if (JS_GC_TYPE(p) != JS_GC_OBJ_TYPE_JS_OBJECT)
-            continue;                   /* it goes with the last object that holds it */
+        JS_SET_GC_MARK(p, 1);
+        if (JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT)
+            rt->gco.stk[k++] = rt->gco.stk[i];          /* anything else goes with the last object that holds it, and its number too */
+    }
+    for (i = 0; i < k; i++) {
+        JSGCObjectHeader *p = gcr_where(rt, rt->gco.member[rt->gco.stk[i]].r);
+
         JO_T(((JSObject *)p))->gc_cut = 0;
         free_object(rt, (JSObject *)p);
     }
