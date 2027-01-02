@@ -281,6 +281,7 @@ static void gco_tables_free(JSRuntime *rt)
     js_table_free(rt, rt->gco.at);
     js_table_free(rt, rt->gco.place);
     js_table_free(rt, rt->gco.edge);
+    js_table_free(rt, rt->gco.out);
     js_table_free(rt, rt->gco.member);
     js_table_free(rt, rt->gco.stk);
     js_table_free(rt, rt->gco.box);
@@ -288,6 +289,8 @@ static void gco_tables_free(JSRuntime *rt)
     rt->gco.at = NULL;
     rt->gco.place = NULL;
     rt->gco.member = NULL;
+    rt->gco.out = NULL;
+    rt->gco.out_cap = 0;
     rt->gco.at_cap = rt->gco.place_cap = rt->gco.edge_cap = rt->gco.member_cap = rt->gco.stk_cap = rt->gco.box_cap = 0;
 }
 
@@ -333,19 +336,31 @@ static bool gco_enter(JSRuntime *rt, const GCNotes *t)
 
 static inline GCOPlace *gco_place_of(JSRuntime *rt, uint32_t r) { return &rt->gco.place[rt->gco.at[gco_box(r)].first + gco_in_box(r)]; }
 
-/* A member holds `c`, an object or a variable. */
-static inline __attribute__((always_inline)) void gco_edge(JSRuntime *rt, const void *c)
+/* How a member that is dead lets go of what it holds: that was all noted when it was visited; it is read again; or its class does it. GCO_NOT: it is none after all. */
+enum { GCO_PLAIN, GCO_READ, GCO_CLASS, GCO_NOT };
+
+/* A member holds `c`, an object or a variable. False: that is no member. */
+static inline __attribute__((always_inline)) bool gco_edge(JSRuntime *rt, const void *c)
 {
     const uint32_t at = gco_place(rt, c);
 
     if (at == 0 || rt->gco.place[at].member == 0)
-        return;
+        return false;
     rt->gco.place[at].left--;
     if (unlikely(rt->gco.edge_n == rt->gco.edge_cap) && !GCO_TABLE(edge, (size_t)rt->gco.edge_n + 1)) {
         rt->gco.failed = true;
-        return;
+        return true;
     }
     rt->gco.edge[rt->gco.edge_n++] = at;
+    return true;
+}
+static inline __attribute__((always_inline)) void gco_out(JSRuntime *rt, JSValue v)
+{
+    if (unlikely(rt->gco.out_n == rt->gco.out_cap) && !GCO_TABLE(out, (size_t)rt->gco.out_n + 1)) {
+        rt->gco.failed = true;
+        return;
+    }
+    rt->gco.out[rt->gco.out_n++] = v;
 }
 static void gco_edge_marked(JSRuntime *rt, JSGCObjectHeader *c)
 {
@@ -406,19 +421,21 @@ static inline bool gco_plain_init(JSProperty *pr)
         } \
     } while (0)
 
-/* Notes what the member holds. False: only its class knows that, and frees it. */
-static inline bool gco_visit(JSRuntime *rt, JSGCObjectHeader *gp, uint32_t i)
+/* Notes what the member holds, and returns how it lets go of it. */
+static inline int gco_visit(JSRuntime *rt, JSGCObjectHeader *gp, uint32_t i)
 {
     const uint32_t from = rt->gco.member[i].from;
+    int how = GCO_PLAIN;
 
-    GCO_EACH(gp, v, pr, { if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT) gco_edge(rt, JS_VALUE_GET_PTR(v)); }, (void)pr, goto other);
-    return true;
+    GCO_EACH(gp, v, pr, { if (JS_VALUE_GET_TAG(v) != JS_TAG_OBJECT || !gco_edge(rt, JS_VALUE_GET_PTR(v))) gco_out(rt, v); }, ((void)pr, how = GCO_READ), goto other);
+    return how;
 other:
+    rt->gco.out_n = rt->gco.member[i].out;
     while (rt->gco.edge_n > from)
         rt->gco.place[rt->gco.edge[--rt->gco.edge_n]].left++;
     if (!mark_children_as(rt, gp, gco_edge_marked, false))
         mark_children(rt, gp, gco_edge_marked);
-    return false;
+    return GCO_CLASS;
 }
 
 #define GCO_FAR     12
@@ -436,26 +453,42 @@ static inline void gco_ahead(JSRuntime *rt, uint32_t r)
         __builtin_prefetch(js_rc(p + k), 1, 3);
 }
 
-/* Lets go of all that the dead member holds and that is not dead, but of its shape and its bytecode. */
-static inline void gco_release(JSRuntime *rt, JSGCObjectHeader *gp)
+static inline void gco_let_go(JSRuntime *rt, JSValue v)
+{
+    void *c = JS_VALUE_GET_PTR(v);
+
+    /* a variable of a frame that still runs has no type of its own */
+    if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT && (JS_GC_TYPE(c) == JS_GC_OBJ_TYPE_VAR_REF || JS_GC_TYPE(c) == JS_GC_OBJ_NONE))
+        free_var_ref(rt, c);
+    else if (js_rc_drop(c))
+        js_free_value_rt(rt, v);
+}
+static no_inline void gco_release_read(JSRuntime *rt, JSGCObjectHeader *gp)
 {
     GCO_EACH(gp, v, pr, {
-        void *c = JS_VALUE_GET_PTR(v);
+        const uint32_t at = JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT ? gco_place(rt, JS_VALUE_GET_PTR(v)) : 0;
 
-        if (JS_VALUE_GET_TAG(v) == JS_TAG_OBJECT) {
-            const uint32_t at = gco_place(rt, c);
-
-            if (at == 0 || rt->gco.place[at].member == 0 || rt->gco.place[at].left != 0) {
-                /* a variable of a frame that still runs has no type of its own */
-                if (JS_GC_TYPE(c) == JS_GC_OBJ_TYPE_VAR_REF || JS_GC_TYPE(c) == JS_GC_OBJ_NONE)
-                    free_var_ref(rt, c);
-                else if (js_rc_drop(c))
-                    js_free_value_rt(rt, v);
-            }
-        } else if (js_rc_drop(c)) {
-            js_free_value_rt(rt, v);
-        }
+        if (at == 0 || rt->gco.place[at].member == 0 || rt->gco.place[at].left != 0)
+            gco_let_go(rt, v);
     }, free_property(rt, pr, JS_PROP_AUTOINIT), abort());
+}
+/* Lets go of all that the dead member holds and that is not dead, but of its shape and its bytecode. */
+static inline void gco_release(JSRuntime *rt, const GCOMember *m)
+{
+    uint32_t k;
+
+    if (unlikely(m->how != GCO_PLAIN)) {
+        gco_release_read(rt, gcr_where(rt, m->r));
+        return;
+    }
+    for (k = m->from; k < m[1].from; k++) {
+        const GCOPlace *q = &rt->gco.place[rt->gco.edge[k]];
+
+        if (q->left != 0)
+            gco_let_go(rt, JS_MKPTR(JS_TAG_OBJECT, gcr_where(rt, rt->gco.member[q->member - 1].r)));
+    }
+    for (k = m->out; k < m[1].out; k++)
+        gco_let_go(rt, rt->gco.out[k]);
 }
 
 /* `p` is dead and has let go of all but its shape and bytecode: its memory is given back. */
@@ -530,9 +563,7 @@ static no_inline void gco_dead(JSRuntime *rt, uint32_t n, uint32_t other)
     rt->drc_in_reconcile = 1;
     rt->gc_phase = JS_GC_PHASE_DECREF;
     for (i = 0; i < plain; i++) {
-        if (i + 8 < plain)
-            gco_ahead(rt, m[s[i + 8]].r);
-        gco_release(rt, gcr_where(rt, m[s[i]].r));
+        gco_release(rt, &m[s[i]]);
     }
     GCO_PART(2);
     if (other != 0) {
@@ -572,11 +603,11 @@ static void gco_look(JSRuntime *rt, int age)
     GCOCohort *c;
     GCOMember *m;
     GCOPlace *at;
-    uint32_t i, n, k, sp = 0, seen = 0, dead = 0, other = 0, live, max = rt->gco.max;
+    uint32_t i, n, k, sp = 0, seen = 0, dead = 0, other = 0, not = 0, live, max = rt->gco.max;
     uint64_t t = js_cycles(), part_t = t;
     bool unseen = false;
 
-    rt->gco.n = rt->gco.box_n = rt->gco.edge_n = rt->gco.next.n = 0;
+    rt->gco.n = rt->gco.box_n = rt->gco.edge_n = rt->gco.out_n = rt->gco.next.n = 0;
     rt->gco.place_n = 1;
     rt->gco.failed = rt->gco.blocks = false;
     if (!GCO_TABLE(at, GCO_CHUNKS + (size_t)rt->box_n) || (rt->gco.at_zero < rt->gco.at_cap &&
@@ -609,20 +640,23 @@ static void gco_look(JSRuntime *rt, int age)
         p = gcr_object(rt, m[i].r);
         q = gco_place_of(rt, m[i].r);
         m[i].from = rt->gco.edge_n;
-        m[i].other = false;
+        m[i].out = rt->gco.out_n;
+        m[i].how = GCO_NOT;
         /* what was made at the place of another object has a number of its own in a cohort of its age */
         if (p == NULL || ((has = gco_age(p)) != age && (has > age || !unseen)) || !gco_fits(p)) {
             if (p != NULL && !JS_GC_ENROLLED(p))
                 gco_set_age(p, max_int(gco_age(p), age + 1));
-            q->member = 0;
+            q->left = INT32_MAX / 2;    /* as if held from outside */
+            not++;
             continue;
         }
         gco_set_age(p, age + 1);
         q->left += js_gc_rc(p);
-        m[i].other = !gco_visit(rt, p, i);
+        m[i].how = gco_visit(rt, p, i);
         seen++;
     }
     m[n].from = rt->gco.edge_n;
+    m[n].out = rt->gco.out_n;
     GC_TRACE_LOOKED(seen);
     GCO_PART(0);
     if (!rt->gco.failed) {
@@ -632,28 +666,29 @@ static void gco_look(JSRuntime *rt, int age)
             const GCOPlace *q = gco_place_of(rt, m[i].r);
 
             s[sp] = i;
-            sp += q->member != 0 && q->left != 0;
+            sp += q->left != 0;
         }
         for (live = sp; sp != 0;) {
             i = s[--sp];
             for (k = m[i].from; k < m[i + 1].from; k++) {
                 GCOPlace *q = &at[edge[k]];
 
-                if (q->left == 0 && q->member != 0) {
+                if (q->left == 0) {
                     q->left = 1;
                     s[sp++] = q->member - 1;
                     live++;
                 }
             }
         }
+        live -= not;
         if (live != seen) {
             /* those of each way to be freed from an end of their own */
             for (i = 0, k = seen - live; i < n; i++) {
                 const GCOPlace *q = gco_place_of(rt, m[i].r);
 
-                if (q->member == 0 || q->left != 0)
+                if (q->left != 0)
                     continue;
-                if (m[i].other)
+                if (m[i].how == GCO_CLASS)
                     s[--k] = i;
                 else
                     s[dead++] = i;
@@ -662,7 +697,7 @@ static void gco_look(JSRuntime *rt, int age)
             dead += other;
         }
         for (i = 0; age + 1 < GCO_AGES && i < n; i++)
-            if (gco_place_of(rt, m[i].r)->member != 0 && gco_place_of(rt, m[i].r)->left != 0)
+            if (m[i].how != GCO_NOT && gco_place_of(rt, m[i].r)->left != 0)
                 gcr_add(rt, &rt->gco.next, m[i].r);
     }
     GCO_PART(1);

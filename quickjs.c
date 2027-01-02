@@ -929,8 +929,9 @@ _Static_assert(JS_CLASS_ERROR_STACK < JS_CLASS_SCRIPT && JS_CLASS_HOST == QJS_CL
 /* A member of a look for garbage in cycles (quickjs-gcage.inc), and the place that each cell of its chunk or arena has in a table */
 typedef struct GCOMember {
     uint32_t r;                     /* its number */
-    uint32_t from : 31;             /* the first of its references */
-    uint32_t other : 1;             /* its class frees it */
+    uint32_t from : 30;             /* the first of its references to members */
+    uint32_t how : 2;               /* GCO_PLAIN ... */
+    uint32_t out;                   /* and the first of its others */
 } GCOMember;
 typedef struct GCOPlace {
     int32_t left;                   /* its count without the references of members */
@@ -1169,8 +1170,9 @@ struct JSRuntime {
         GCOBox *at;                 /* of each chunk, and of each arena after them */
         uint32_t *box;              /* which have some */
         uint32_t *edge;             /* the references of members on members, in the order of the members: the places of those */
+        JSValue *out;               /* what else they hold that is counted, in the same order */
         uint32_t *stk;              /* members whose references are still to be followed, or that are dead */
-        uint32_t n, member_cap, place_n, place_cap, at_zero, at_cap, box_n, box_cap, edge_n, edge_cap, stk_cap;
+        uint32_t n, member_cap, place_n, place_cap, at_zero, at_cap, box_n, box_cap, edge_n, edge_cap, out_n, out_cap, stk_cap;
         bool blocks;                /* a member is no cell of the nursery's range */
         bool failed;                /* there was no memory for `edge`: nothing is taken to be dead */
         bool waited;                /* gco_in_reconcile */
