@@ -282,6 +282,7 @@ static void gco_tables_free(JSRuntime *rt)
     js_table_free(rt, rt->gco.place);
     js_table_free(rt, rt->gco.edge);
     js_table_free(rt, rt->gco.out);
+    js_table_free(rt, rt->gco.bits);
     js_table_free(rt, rt->gco.member);
     js_table_free(rt, rt->gco.stk);
     js_table_free(rt, rt->gco.box);
@@ -290,11 +291,12 @@ static void gco_tables_free(JSRuntime *rt)
     rt->gco.place = NULL;
     rt->gco.member = NULL;
     rt->gco.out = NULL;
-    rt->gco.out_cap = 0;
+    rt->gco.bits = NULL;
+    rt->gco.out_cap = rt->gco.bits_cap = 0;
     rt->gco.at_cap = rt->gco.place_cap = rt->gco.edge_cap = rt->gco.member_cap = rt->gco.stk_cap = rt->gco.box_cap = 0;
 }
 
-/* The objects of a cohort become members, as far as their numbers go. */
+/* The objects of a cohort are to be members, as far as their numbers go. */
 static bool gco_enter(JSRuntime *rt, const GCNotes *t)
 {
     uint32_t i;
@@ -305,6 +307,7 @@ static bool gco_enter(JSRuntime *rt, const GCNotes *t)
         const uint32_t r = t->v[i], b = gco_box(r);
         GCOBox *x = &rt->gco.at[b];
         uint32_t at;
+        uint64_t *w;
 
         if (i + 16 < t->n && !(t->v[i + 16] & GCR_CELL))
             __builtin_prefetch(GCB_PTR(rt->box[t->v[i + 16] >> GCR_BLOCK_BITS]), 0, 3);
@@ -313,25 +316,50 @@ static bool gco_enter(JSRuntime *rt, const GCNotes *t)
 
             if (n == 0)
                 continue;
-            if (!GCO_TABLE(place, (size_t)rt->gco.place_n + n) || !GCO_TABLE(box, (size_t)rt->gco.box_n + 1))
+            if (!GCO_TABLE(place, (size_t)rt->gco.place_n + n) || !GCO_TABLE(box, (size_t)rt->gco.box_n + 1) ||
+                !GCO_TABLE(bits, (size_t)rt->gco.bits_n + (n + 63) / 64))
                 return false;
             rt->gco.box[rt->gco.box_n++] = b;
             x->first = rt->gco.place_n;
             x->n = n;
             memset(rt->gco.place + x->first, 0, n * sizeof(*rt->gco.place));
             rt->gco.place_n += n;
+            x->bits = rt->gco.bits_n;
+            rt->gco.bits_n += (n + 63) / 64;
+            memset(rt->gco.bits + x->bits, 0, (n + 63) / 64 * sizeof(*rt->gco.bits));
             rt->gco.blocks |= !(r & GCR_CELL);
         }
         at = gco_in_box(r);
         if (unlikely(at >= x->n))           /* there are larger cells by now, and fewer */
             continue;
-        at += x->first;
-        if (rt->gco.place[at].member != 0)
-            continue;
-        rt->gco.member[rt->gco.n].r = r;
-        rt->gco.place[at].member = ++rt->gco.n;
+        w = &rt->gco.bits[x->bits + at / 64];
+        rt->gco.n += !(*w >> at % 64 & 1);
+        *w |= 1ull << at % 64;
     }
     return true;
+}
+/* They get their numbers in the order of their addresses, in which they are visited and freed: memory is read fastest that way. */
+static void gco_number(JSRuntime *rt)
+{
+    uint32_t i, k, n = 0;
+
+    for (i = 0; i < rt->gco.box_n; i++) {
+        const uint32_t b = rt->gco.box[i], r = b < GCO_CHUNKS ? GCR_CELL | b << GCR_CELL_BITS : (b - GCO_CHUNKS) << GCR_BLOCK_BITS;
+        const GCOBox *x = &rt->gco.at[b];
+        GCOPlace *q = rt->gco.place + x->first;
+
+        for (k = 0; k < x->n; k += 64) {
+            uint64_t w;
+
+            for (w = rt->gco.bits[x->bits + k / 64]; w != 0; w &= w - 1) {
+                const uint32_t at = k + (uint32_t)ctz64(w);
+
+                rt->gco.member[n].r = r | at;
+                q[at].member = ++n;
+            }
+        }
+    }
+    assert(n == rt->gco.n);
 }
 
 static inline GCOPlace *gco_place_of(JSRuntime *rt, uint32_t r) { return &rt->gco.place[rt->gco.at[gco_box(r)].first + gco_in_box(r)]; }
@@ -439,7 +467,6 @@ other:
 }
 
 #define GCO_FAR     12
-#define GCO_NEAR    5
 /* The lines of an object that is soon visited */
 static inline void gco_ahead(JSRuntime *rt, uint32_t r)
 {
@@ -607,7 +634,7 @@ static void gco_look(JSRuntime *rt, int age)
     uint64_t t = js_cycles(), part_t = t;
     bool unseen = false;
 
-    rt->gco.n = rt->gco.box_n = rt->gco.edge_n = rt->gco.out_n = rt->gco.next.n = 0;
+    rt->gco.n = rt->gco.box_n = rt->gco.edge_n = rt->gco.out_n = rt->gco.bits_n = rt->gco.next.n = 0;
     rt->gco.place_n = 1;
     rt->gco.failed = rt->gco.blocks = false;
     if (!GCO_TABLE(at, GCO_CHUNKS + (size_t)rt->box_n) || (rt->gco.at_zero < rt->gco.at_cap &&
@@ -622,6 +649,7 @@ static void gco_look(JSRuntime *rt, int age)
             rt->gco.age[age].last = NULL;
         gco_retire(rt, c);
     }
+    gco_number(rt);
     n = rt->gco.n;
     m = rt->gco.member;
     at = rt->gco.place;
@@ -632,11 +660,6 @@ static void gco_look(JSRuntime *rt, int age)
 
         if (i + GCO_FAR < n)
             gco_ahead(rt, m[i + GCO_FAR].r);
-        if (i + GCO_NEAR < n && (p = gcr_where(rt, m[i + GCO_NEAR].r)) != NULL && JS_GC_TYPE(p) == JS_GC_OBJ_TYPE_JS_OBJECT) {
-            /* of one that is gone, any address */
-            __builtin_prefetch(JS_SHAPE((JSObject *)p), 0, 3);
-            __builtin_prefetch((void *)((JSObject *)p)->u.array.u.values, 0, 3);
-        }
         p = gcr_object(rt, m[i].r);
         q = gco_place_of(rt, m[i].r);
         m[i].from = rt->gco.edge_n;

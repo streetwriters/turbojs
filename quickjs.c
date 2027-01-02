@@ -939,6 +939,7 @@ typedef struct GCOPlace {
 } GCOPlace;
 typedef struct GCOBox {
     uint32_t first, n;              /* the places of its cells: where they begin, or 0 if none is a member; and how many there are */
+    uint32_t bits;                  /* where the bits of those that are members begin */
 } GCOBox;
 
 struct JSRuntime {
@@ -1170,9 +1171,10 @@ struct JSRuntime {
         GCOBox *at;                 /* of each chunk, and of each arena after them */
         uint32_t *box;              /* which have some */
         uint32_t *edge;             /* the references of members on members, in the order of the members: the places of those */
+        uint64_t *bits;             /* the cells that are members, one bit each */
         JSValue *out;               /* what else they hold that is counted, in the same order */
         uint32_t *stk;              /* members whose references are still to be followed, or that are dead */
-        uint32_t n, member_cap, place_n, place_cap, at_zero, at_cap, box_n, box_cap, edge_n, edge_cap, out_n, out_cap, stk_cap;
+        uint32_t n, member_cap, place_n, place_cap, at_zero, at_cap, box_n, box_cap, edge_n, edge_cap, out_n, out_cap, bits_n, bits_cap, stk_cap;
         bool blocks;                /* a member is no cell of the nursery's range */
         bool failed;                /* there was no memory for `edge`: nothing is taken to be dead */
         bool waited;                /* gco_in_reconcile */
