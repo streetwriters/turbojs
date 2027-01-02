@@ -355,14 +355,13 @@ static void gco_number(JSRuntime *rt)
                 const uint32_t at = k + (uint32_t)ctz64(w);
 
                 rt->gco.member[n].r = r | at;
+                rt->gco.member[n].at = x->first + at;
                 q[at].member = ++n;
             }
         }
     }
     assert(n == rt->gco.n);
 }
-
-static inline GCOPlace *gco_place_of(JSRuntime *rt, uint32_t r) { return &rt->gco.place[rt->gco.at[gco_box(r)].first + gco_in_box(r)]; }
 
 /* How a member that is dead lets go of what it holds: that was all noted when it was visited; it is read again; or its class does it. GCO_NOT: it is none after all. */
 enum { GCO_PLAIN, GCO_READ, GCO_CLASS, GCO_NOT };
@@ -380,6 +379,7 @@ static inline __attribute__((always_inline)) bool gco_edge(JSRuntime *rt, const 
         return true;
     }
     rt->gco.edge[rt->gco.edge_n++] = at;
+    rt->gco.failed |= rt->gco.edge_n >> 28 != 0;
     return true;
 }
 static inline __attribute__((always_inline)) void gco_out(JSRuntime *rt, JSValue v)
@@ -633,6 +633,7 @@ static void gco_look(JSRuntime *rt, int age)
     uint32_t i, n, k, sp = 0, seen = 0, dead = 0, other = 0, not = 0, live, max = rt->gco.max;
     uint64_t t = js_cycles(), part_t = t;
     bool unseen = false;
+    const bool all = !rt->gcp.on;
 
     rt->gco.n = rt->gco.box_n = rt->gco.edge_n = rt->gco.out_n = rt->gco.bits_n = rt->gco.next.n = 0;
     rt->gco.place_n = 1;
@@ -640,14 +641,17 @@ static void gco_look(JSRuntime *rt, int age)
     if (!GCO_TABLE(at, GCO_CHUNKS + (size_t)rt->box_n) || (rt->gco.at_zero < rt->gco.at_cap &&
         (memset(rt->gco.at + rt->gco.at_zero, 0, (rt->gco.at_cap - rt->gco.at_zero) * sizeof(*rt->gco.at)), rt->gco.at_zero = rt->gco.at_cap, false)))
         return;
-    while (rt->gco.n < max && (c = rt->gco.age[age].first) != NULL && rt->gco.made - c->stamp >= gco_need(rt, age)) {
-        unseen |= c->unseen;
-        if (!gco_enter(rt, &c->t))
-            gcr_lost(rt);               /* those that have no place are looked at with the whole heap */
-        rt->gco.age[age].first = c->next;
-        if (c->next == NULL)
-            rt->gco.age[age].last = NULL;
-        gco_retire(rt, c);
+    /* With all that is younger, unless the time is short: of a cycle whose parts became old one after the other, all have to be there. */
+    for (k = all ? 0 : age; k <= (uint32_t)age; k++) {
+        while ((all || rt->gco.n < max) && (c = rt->gco.age[k].first) != NULL && (k < (uint32_t)age || rt->gco.made - c->stamp >= gco_need(rt, age))) {
+            unseen |= c->unseen;
+            if (!gco_enter(rt, &c->t))
+                gcr_lost(rt);           /* those that have no place are looked at with the whole heap */
+            rt->gco.age[k].first = c->next;
+            if (c->next == NULL)
+                rt->gco.age[k].last = NULL;
+            gco_retire(rt, c);
+        }
     }
     gco_number(rt);
     n = rt->gco.n;
@@ -661,19 +665,20 @@ static void gco_look(JSRuntime *rt, int age)
         if (i + GCO_FAR < n)
             gco_ahead(rt, m[i + GCO_FAR].r);
         p = gcr_object(rt, m[i].r);
-        q = gco_place_of(rt, m[i].r);
+        q = &at[m[i].at];
         m[i].from = rt->gco.edge_n;
         m[i].out = rt->gco.out_n;
         m[i].how = GCO_NOT;
         /* what was made at the place of another object has a number of its own in a cohort of its age */
-        if (p == NULL || ((has = gco_age(p)) != age && (has > age || !unseen)) || !gco_fits(p)) {
+        if (p == NULL || ((has = gco_age(p)) != age && (has > age || (!unseen && !all))) || !gco_fits(p)) {
             if (p != NULL && !JS_GC_ENROLLED(p))
                 gco_set_age(p, max_int(gco_age(p), age + 1));
             q->left = INT32_MAX / 2;    /* as if held from outside */
             not++;
             continue;
         }
-        gco_set_age(p, age + 1);
+        gco_set_age(p, has + 1);
+        m[i].age = has;
         q->left += js_gc_rc(p);
         m[i].how = gco_visit(rt, p, i);
         seen++;
@@ -686,7 +691,7 @@ static void gco_look(JSRuntime *rt, int age)
         uint32_t *s = rt->gco.stk, *edge = rt->gco.edge;
 
         for (i = 0; i < n; i++) {
-            const GCOPlace *q = gco_place_of(rt, m[i].r);
+            const GCOPlace *q = &at[m[i].at];
 
             s[sp] = i;
             sp += q->left != 0;
@@ -707,7 +712,7 @@ static void gco_look(JSRuntime *rt, int age)
         if (live != seen) {
             /* those of each way to be freed from an end of their own */
             for (i = 0, k = seen - live; i < n; i++) {
-                const GCOPlace *q = gco_place_of(rt, m[i].r);
+                const GCOPlace *q = &at[m[i].at];
 
                 if (q->left != 0)
                     continue;
@@ -719,8 +724,8 @@ static void gco_look(JSRuntime *rt, int age)
             other = seen - live - dead;
             dead += other;
         }
-        for (i = 0; age + 1 < GCO_AGES && i < n; i++)
-            if (m[i].how != GCO_NOT && gco_place_of(rt, m[i].r)->left != 0)
+        for (i = 0; (all || age + 1 < GCO_AGES) && i < n; i++)
+            if (m[i].how != GCO_NOT && m[i].age + 1 < GCO_AGES && at[m[i].at].left != 0)
                 gcr_add(rt, &rt->gco.next, m[i].r);
     }
     GCO_PART(1);
@@ -734,12 +739,13 @@ static void gco_look(JSRuntime *rt, int age)
     rt->gco.st_seen[age] += n;
     rt->gco.st_dead[age] += dead;
     /* what lives waits for the next time together with what was looked at before it */
-    if (age + 1 < GCO_AGES && rt->gco.next.n != 0) {
+    if (rt->gco.next.n != 0) {
         const GCNotes *next = &rt->gco.next;
+        const int to = all ? 1 : age + 1;
 
-        c = rt->gco.age[age + 1].last;
-        if ((c == NULL || c->unseen || c->t.n + live > max || rt->gco.made - c->born > gco_need(rt, age + 1) / 2) && (c = gco_new(rt)) != NULL)
-            gco_append(rt, age + 1, c);
+        c = rt->gco.age[to].last;
+        if ((c == NULL || c->unseen || c->t.n + live > max || rt->gco.made - c->born > gco_need(rt, to) / 2) && (c = gco_new(rt)) != NULL)
+            gco_append(rt, to, c);
         if (c != NULL) {
             for (i = 0; i < next->n; i++)
                 gcr_add(rt, &c->t, next->v[i]);
@@ -762,13 +768,13 @@ static void gco_look(JSRuntime *rt, int age)
         else if (dead < n / 4)
             rt->gco.soon = false;
     }
-    if (age == 0 && !rt->gco.fixed) {
-        /* Little garbage: it was too early, or there is none. Most of it garbage: that could have been found sooner. */
+    if ((all || age == 0) && !rt->gco.fixed) {
+        /* To visit what lives is work for nothing: no more than about a quarter of it may be that, unless so much would pile up meanwhile. */
         size_t longest = min_int64(GCO_AGE_MAX, max_int64(GCO_AGE_MIN, js_old_size(rt) / 2));
 
-        if (dead < n / 8)
+        if (live > n / 4)
             rt->gco.wait += rt->gco.wait / 2;
-        else if (dead > n / 2)
+        else if (live < n / 8)
             rt->gco.wait -= rt->gco.wait / 16;
         rt->gco.wait = max_int64(GCO_AGE_MIN, min_int64(rt->gco.wait, longest));
     }
@@ -837,9 +843,9 @@ static void gco_in_reconcile(JSRuntime *rt)
     gco_close(rt);
     if (!gco_able(rt) || rt->gcp.ending)
         return;
-    for (age = 0; age < GCO_AGES; ) {
+    for (age = rt->gcp.on ? 0 : GCO_AGES - 1; (unsigned)age < GCO_AGES; ) {
         if ((behind = gco_behind(rt, age)) == 0) {
-            age++;
+            age += rt->gcp.on ? 1 : -1;
             continue;
         }
         if (rt->gco.passes[age] != 0 && !rt->gco.fixed && !gcp_small) {

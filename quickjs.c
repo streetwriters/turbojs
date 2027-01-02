@@ -929,9 +929,11 @@ _Static_assert(JS_CLASS_ERROR_STACK < JS_CLASS_SCRIPT && JS_CLASS_HOST == QJS_CL
 /* A member of a look for garbage in cycles (quickjs-gcage.inc), and the place that each cell of its chunk or arena has in a table */
 typedef struct GCOMember {
     uint32_t r;                     /* its number */
-    uint32_t from : 30;             /* the first of its references to members */
+    uint32_t from : 28;             /* the first of its references to members */
+    uint32_t age : 2;               /* its age before the look */
     uint32_t how : 2;               /* GCO_PLAIN ... */
     uint32_t out;                   /* and the first of its others */
+    uint32_t at;                    /* its place */
 } GCOMember;
 typedef struct GCOPlace {
     int32_t left;                   /* its count without the references of members */
