@@ -518,7 +518,7 @@ static inline void gco_release(JSRuntime *rt, const GCOMember *m)
         gco_let_go(rt, rt->gco.out[k]);
 }
 
-/* `p` is dead and has let go of all but its shape and bytecode: its memory is given back. */
+/* `p` is dead and has let go of all but its shape and bytecode: it lets go of these, and of the memory beside its own. */
 static inline void gco_drop(JSRuntime *rt, JSGCObjectHeader *gp, JSFreeAcc *acc)
 {
     assert(!JS_GC_IN_ZCT(gp));          /* else it is in a list of what waits to be freed */
@@ -547,7 +547,64 @@ static inline void gco_drop(JSRuntime *rt, JSGCObjectHeader *gp, JSFreeAcc *acc)
         if (unlikely(--JS_REF_COUNT(sh) <= 0))
             js_free_shape0(rt, sh);
     }
-    js_free_block_acc(rt, gp, acc);
+}
+/* So many old objects of the chunk, whose bits are cleared already, are gone. */
+static void gco_cells_gone(JSRuntime *rt, YChunk *c, uint32_t n)
+{
+    YSide *sd = Y_SIDE_OF(c);
+    YNursery *yn = rt->nursery;
+
+    yn->cnt[4] += n;
+    yn->livecells -= n;
+    sd->live -= n;
+    if (c->ymode)
+        return;                 /* the collection of the nursery looks at it */
+    if (sd->live == 0)
+        y_chunk_release(c);
+    else if (sd->live <= sd->few)
+        y_chunk_has_room(yn, c);
+}
+/* The memory of the members gco.stk[0 .. n), which are dead and in the order of their addresses, is given back: that of cells a chunk at a time. */
+static void gco_drop_all(JSRuntime *rt, uint32_t n, JSFreeAcc *acc)
+{
+    const GCOMember *m = rt->gco.member;
+    const uint32_t *s = rt->gco.stk;
+    uint32_t i, k, end, box;
+
+    for (i = 0; i < n; i = end) {
+        YChunk *c;
+        uint64_t *occ, gone = 0;
+        uint32_t word = 0, stride;
+        uint8_t *at;
+
+        box = gco_box(m[s[i]].r);
+        if (box >= GCO_CHUNKS) {
+            JSGCObjectHeader *p = gcr_where(rt, m[s[i]].r);
+
+            gco_drop(rt, p, acc);
+            js_free_block_acc(rt, p, acc);
+            end = i + 1;
+            continue;
+        }
+        c = (YChunk *)((uintptr_t)Y_BASE + ((uintptr_t)box << 16));
+        occ = Y_OCC_OF(c);
+        stride = Y_SIDE_OF(c)->stride;
+        at = (uint8_t *)c + 64 + offsetof(JSMallocBlockHeader, user_data);
+        for (end = i; end < n && gco_box(m[s[end]].r) == box; end++) {
+            k = gco_in_box(m[s[end]].r);
+            if (end + 8 < n)
+                __builtin_prefetch(js_rc(at + (size_t)gco_in_box(m[s[end + 8]].r) * stride), 1, 3);
+            gco_drop(rt, (JSGCObjectHeader *)(void *)(at + (size_t)k * stride), acc);
+            if (k / 64 != word) {
+                occ[word] &= ~gone;
+                gone = 0;
+                word = k / 64;
+            }
+            gone |= 1ull << k % 64;
+        }
+        occ[word] &= ~gone;
+        gco_cells_gone(rt, c, end - i);
+    }
 }
 
 #define GCO_PART(k) do { uint64_t c_ = js_cycles(); rt->gco.st_part[k] += c_ - part_t; part_t = c_; } while (0)
@@ -604,11 +661,7 @@ static no_inline void gco_dead(JSRuntime *rt, uint32_t n, uint32_t other)
         rt->gc_phase = JS_GC_PHASE_DECREF;
         GCO_PART(3);
     }
-    for (i = 0; i < plain; i++) {
-        if (i + 8 < plain)
-            __builtin_prefetch(js_rc(gcr_where(rt, m[s[i + 8]].r)), 1, 3);
-        gco_drop(rt, gcr_where(rt, m[s[i]].r), &acc);
-    }
+    gco_drop_all(rt, plain, &acc);
     rt->malloc_state.malloc_count -= acc.count;
     rt->malloc_state.malloc_size -= acc.size;
     rt->gc_phase = JS_GC_PHASE_NONE;
