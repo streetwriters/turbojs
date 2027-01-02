@@ -926,6 +926,20 @@ _Static_assert(JS_CLASS_ERROR_STACK < JS_CLASS_SCRIPT && JS_CLASS_HOST == QJS_CL
 #define JS_CODEGEN_ANYWAY(rt) false
 #endif
 
+/* A member of a look for garbage in cycles (quickjs-gcage.inc), and the place that each cell of its chunk or arena has in a table */
+typedef struct GCOMember {
+    struct JSGCObjectHeader *p;     /* NULL: it is none after all */
+    uint32_t r, at, from;           /* its number and place, and the first of its references */
+    bool other;                     /* its class frees it */
+} GCOMember;
+typedef struct GCOPlace {
+    int32_t left;                   /* its count without the references of members */
+    uint32_t member;                /* and its number among them, from 1; 0: none */
+} GCOPlace;
+typedef struct GCOBox {
+    uint32_t first, n;              /* the places of its cells: where they begin, or 0 if none is a member; and how many there are */
+} GCOBox;
+
 struct JSRuntime {
     JSWeakTab weak_tab;
     JSMallocFunctions mf;
@@ -1147,18 +1161,21 @@ struct JSRuntime {
         bool hidden;                /* the last search of the whole heap has found much garbage */
         size_t wait;                /* a cohort is looked at when so many more were (gco_need) */
         uint32_t max;               /* objects for one stop */
-        struct JSGCObjectHeader **m, **stk;
         GCNotes open;               /* what was made, or made old, since the last cohort was closed */
         GCNotes next;               /* what lives of those that are looked at */
         bool all;                   /* not all that is young has a number: the next search of the whole heap is for everything */
-        uint32_t cap, stk_n, n, most;
-        JSValue *zero;              /* what is no member and has no reference left but those of members */
-        uint32_t zero_n, zero_cap;
-        bool failed;
+        GCOMember *member;          /* of the look */
+        GCOPlace *place;            /* of all cells of their chunks and arenas */
+        GCOBox *at;                 /* of each chunk, and of each arena after them */
+        uint32_t *box;              /* which have some */
+        uint32_t *edge;             /* the references of members on members, in the order of the members: the places of those */
+        uint32_t *stk;              /* members whose references are still to be followed, or that are dead */
+        uint32_t n, member_cap, place_n, place_cap, at_zero, at_cap, box_n, box_cap, edge_n, edge_cap, stk_cap;
+        bool blocks;                /* a member is no cell of the nursery's range */
+        bool failed;                /* there was no memory for `edge`: nothing is taken to be dead */
         bool waited;                /* gco_in_reconcile */
         bool late;                  /* what lived when it was looked at first is garbage at the second look: nothing may miss that one */
         uint8_t pass[GCO_AGES], passes[GCO_AGES];   /* after a look that found little so many cohorts of that age are passed over, and are left of these */
-        int now;                    /* the age that is looked at */
         uint64_t st_stops[8], st_young, st_rec, st_young_t;       /* reconciles by their length: up to 1, 2, 4 ... ms; the longest; its nursery's part */
         uint32_t st_young_n, st_young_c;
         uint64_t st_dead_t, st_look_t;          /* of the last stop: what freeing took before the looks, and they */
