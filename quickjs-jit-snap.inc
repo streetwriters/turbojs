@@ -85,7 +85,7 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
         h.is_prototype = 1; l->flags_plain = h.word; h.is_exotic = 0;
         h.gv_watched = 1; l->flags_event = h.word; h.is_prototype = 0;
         l->flags_watched = h.word;
-        l->flags_ext = 0;               /* one that cannot be extended has a shape of its own */
+        l->flags_ext = 0;               /* one that cannot be extended has a closed shape */
     }
 #else
     l->off_shape = offsetof(JSObject, shape_);
@@ -1242,8 +1242,8 @@ static int jit_is_global(JSContext *ctx, const JSShape *sh)
     return sh != NULL && (sh == JS_SHAPE(JS_VALUE_GET_OBJ(ctx->global_obj)) || sh == JS_SHAPE(JS_VALUE_GET_OBJ(ctx->global_var_obj)));
 }
 
-/* With QJS_HEAD8, whether objects of the shape may be ones that cannot be extended: sealed and frozen ones share shapes, any other that cannot
-   be extended has its own, which is never taken into code. */
+/* With QJS_HEAD8, whether objects of the shape may be ones that cannot be extended: all others with the shape of one that can have a closed shape
+   (JSShape.closed), to which nothing is added. */
 static bool jit_sealed(JSShape *sh)
 {
     JSShapeProperty *pr = get_shape_prop(sh);

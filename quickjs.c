@@ -3797,6 +3797,7 @@ struct JSShape {
     uint8_t y_waits : 1; /* on the list of those that wait for the nursery's collection to be freed (js_shape_wait), when that had no room for it */
     uint8_t had_add : 1; /* JSRuntime.put_add_cache was given an entry for adding a property to it */
     uint8_t goes_wide : 1; /* of one with narrow properties: an object that had it got a value that does not fit, so the next ones are made without */
+    uint8_t closed : 1; /* with QJS_HEAD8: its objects cannot be extended. Compiled code knows by the shape alone that an object can get a property */
     uint8_t want; /* the room that objects made with this shape turned out to need (js_shape_wants); JS_WANT_CODED: compiled code makes some; JS_WANT_KNOWN */
     uint16_t y_site; /* index of this shape's allocation-site record in yn->site (0: none yet) */
     uint16_t y_let_go; /* the nursery's epoch when something that is no cell last gave up a reference: cells of that epoch may have the shape (js_shape_shared) */
@@ -4007,6 +4008,7 @@ struct JSObject {
 #define JS_SET_CTOR(p, v) js_set_ctor((p), (v))
 #define JS_SET_CTOR_NEW(p, v) ((void)0)        /* before a new function has its bytecode: the bit is zero, which is right */
 #define JS_IS_DDA(p) (JS_SHAPE(p)->is_dda)
+#define JS_SHAPE_CLOSED(sh) ((sh)->closed)
 #define JS_SET_DDA(p) ((void)0)                 /* JS_SetIsHTMLDDA sees to it */
 #define JS_IS_UNCATCHABLE(p) (JS_SHAPE(p)->is_uncatchable)
 #define JS_RARE_CLEAR(p) ((void)0)
@@ -4026,6 +4028,7 @@ struct JSObject {
 #define JS_SET_CTOR(p, v) (JO_T(p)->is_constructor = (v))
 #define JS_SET_CTOR_NEW(p, v) JS_SET_CTOR(p, v)
 #define JS_IS_DDA(p) ((p)->is_HTMLDDA)
+#define JS_SHAPE_CLOSED(sh) false
 #define JS_SET_DDA(p) ((p)->is_HTMLDDA = 1)
 #define JS_IS_UNCATCHABLE(p) ((p)->is_uncatchable_error)
 #define JS_RARE_CLEAR(p) ((p)->is_constructor = (p)->is_uncatchable_error = (p)->is_HTMLDDA = (p)->is_kept = 0)
@@ -15857,7 +15860,7 @@ static inline uint32_t shape_first_hash(const JSShape *sh)
 /* Whether objects of the two shapes are of one kind and have their properties in the same place. */
 static inline bool shape_same_kind(const JSShape *a, const JSShape *b)
 {
-    return a->class_id == b->class_id && a->props_at == b->props_at && a->room == b->room;
+    return a->class_id == b->class_id && a->props_at == b->props_at && a->room == b->room && JS_SHAPE_CLOSED(a) == JS_SHAPE_CLOSED(b);
 }
 
 static inline size_t js_object_body_size(JSClassID class_id)
@@ -15976,7 +15979,7 @@ static inline JSShape *js_new_shape_body(JSContext *ctx, JSObject *proto,
     sh->y_site = 0;
     sh->names = NULL;
 #if QJS_HEAD8
-    sh->is_dda = sh->is_uncatchable = 0;
+    sh->is_dda = sh->is_uncatchable = sh->closed = 0;
 #endif
     return sh;
 }
@@ -17529,7 +17532,7 @@ static inline JSShape *find_hashed_shape_body(JSRuntime *rt, JSObject *proto, JS
         if (sh1->hash == h &&
             sh1->proto == proto &&
             sh1->prop_count == 0 &&
-            sh1->class_id == class_id && sh1->room == room && sh1->props_at == body && !gcp_gone(rt, sh1)) {
+            sh1->class_id == class_id && sh1->room == room && sh1->props_at == body && !JS_SHAPE_CLOSED(sh1) && !gcp_gone(rt, sh1)) {
             return sh1;
         }
     }
@@ -17558,7 +17561,7 @@ static JSShape *find_hashed_shape_at(JSRuntime *rt, JSShape *sh,
         if (sh1->hash == h &&
             sh1->proto == sh->proto &&
             sh1->class_id == sh->class_id && sh1->room == sh->room && sh1->props_at == ((sh->props_at & ~1u) | outgrown) &&
-            sh1->prop_count == ((n = sh->prop_count) + 1) && !gcp_gone(rt, sh1)) {
+            sh1->prop_count == ((n = sh->prop_count) + 1) && JS_SHAPE_CLOSED(sh1) == JS_SHAPE_CLOSED(sh) && !gcp_gone(rt, sh1)) {
             for(i = 0; i < n; i++) {
                 if (unlikely(get_shape_prop(sh1)[i].atom != get_shape_prop(sh)[i].atom) ||
                     unlikely(get_shape_prop(sh1)[i].flags != get_shape_prop(sh)[i].flags))
@@ -17784,7 +17787,7 @@ static JSShape *js_shape_wide(JSRuntime *rt, JSShape *sh, uint32_t room)
 
     for (w = rt->shape_hash[get_shape_hash(sh->hash, rt->shape_hash_bits)]; w != NULL; w = w->shape_hash_next)
         if (w->hash == sh->hash && w->proto == sh->proto && w->class_id == sh->class_id && (w->props_at & ~1u) == body && (uint32_t)w->prop_count == n &&
-            !gcp_gone(rt, w)) {
+            JS_SHAPE_CLOSED(w) == JS_SHAPE_CLOSED(sh) && !gcp_gone(rt, w)) {
             const JSShapeProperty *a = get_shape_prop(w), *b = get_shape_prop(sh);
             uint32_t i;
 
@@ -27788,9 +27791,11 @@ int JS_PreventExtensions(JSContext *ctx, JSValueConst obj)
         return false;               /* although it is not extensible: nothing is done to it */
 #endif
 #if QJS_HEAD8 && QJS_JIT
-    /* compiled code knows by its shape that an object can get a property (jit_add_shape) */
-    if (JS_SHAPE(p)->is_hashed && js_shape_prepare_update(ctx, p, NULL))
-        return -1;
+    if (JS_EXTENSIBLE(p)) {
+        if (js_shape_prepare_update(ctx, p, NULL))
+            return -1;
+        JS_SHAPE(p)->closed = 1;
+    }
 #endif
     JS_SET_EXTENSIBLE(p, false);
     return true;
@@ -40021,7 +40026,7 @@ static bool js_can_adopt_shape(JSObject *tp, JSObject *sp)
 {
     JSShape *sh = JS_SHAPE(sp);
 
-    return sh->is_hashed && sh->prop_count > 0 && JS_SHAPE(tp)->prop_count == 0 && JS_CLASS(tp) == JS_CLASS(sp) && JS_ROOM(tp) >= JS_SHAPE(tp)->room &&
+    return sh->is_hashed && !JS_SHAPE_CLOSED(sh) && sh->prop_count > 0 && JS_SHAPE(tp)->prop_count == 0 && JS_CLASS(tp) == JS_CLASS(sp) && JS_ROOM(tp) >= JS_SHAPE(tp)->room &&
            (JS_SHAPE_OUTGROWN(sh) || JS_FITS(tp, sh)) && (sh->props_at & ~1u) == (JS_SHAPE(tp)->props_at & ~1u) && !JS_OUTGROWN(tp) &&
            JS_SHAPE(tp)->proto == sh->proto && !JO_W(tp)->is_prototype && !JO_W(tp)->gv_watched;
 }

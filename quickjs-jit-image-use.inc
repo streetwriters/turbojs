@@ -205,7 +205,7 @@ static JSShape *im_empty_shape(JSContext *ctx, JSObject *proto, uint32_t size, u
     JSShape *sh;
 
     for (sh = rt->shape_hash[get_shape_hash(h, rt->shape_hash_bits)]; sh != NULL; sh = sh->shape_hash_next)
-        if (sh->hash == h && sh->proto == proto && sh->class_id == cls && sh->room == room && sh->props_at == at && sh->prop_count == 0 && !gcp_gone(rt, sh) && (size == 0 || (uint32_t)sh->prop_size == size))
+        if (sh->hash == h && sh->proto == proto && sh->class_id == cls && sh->room == room && sh->props_at == at && sh->prop_count == 0 && !JS_SHAPE_CLOSED(sh) && !gcp_gone(rt, sh) && (size == 0 || (uint32_t)sh->prop_size == size))
             return js_dup_shape(sh);
     if (cls != JS_CLASS_OBJECT && size != 0 && size != room)
         return NULL;
@@ -241,7 +241,7 @@ static JSShape *im_sized_shape(JSContext *ctx, JSShape *sh, JSAtom atom, int fla
 
     for (s = rt->shape_hash[get_shape_hash(h, rt->shape_hash_bits)]; s != NULL; s = s->shape_hash_next) {
         if (s->hash != h || s->proto != sh->proto || (uint32_t)s->prop_count != n + 1 || (uint32_t)s->prop_size != size || s->class_id != sh->class_id || s->room != sh->room ||
-            s->props_at != ((sh->props_at & ~1u) | outgrown) || gcp_gone(rt, s) ||
+            s->props_at != ((sh->props_at & ~1u) | outgrown) || JS_SHAPE_CLOSED(s) || gcp_gone(rt, s) ||
             get_shape_prop(s)[n].atom != atom || get_shape_prop(s)[n].flags != flags)
             continue;
         for (i = 0; i < n && get_shape_prop(s)[i].atom == get_shape_prop(sh)[i].atom && get_shape_prop(s)[i].flags == get_shape_prop(sh)[i].flags; i++)
