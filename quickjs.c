@@ -21812,7 +21812,7 @@ static no_inline bool js_drc_early(JSRuntime *rt)
 {
     uint32_t n = rt->zct_len + rt->zct_nobj;
 
-    if (!rt->gcp.on || rt->nursery == NULL || rt->zct_limit == 0 || n > JS_DRC_LIM_PIECES || rt->malloc_state.malloc_size >= rt->drc_malloc_mark ||
+    if (!(rt->gcp.on || rt->gco.on) || rt->nursery == NULL || rt->zct_limit == 0 || n > JS_DRC_LIM_PIECES || rt->malloc_state.malloc_size >= rt->drc_malloc_mark ||
         (n >= JS_DRC_LIM_FEW && (uint64_t)n * JS_DRC_PARKED_SHARE >= rt->nursery->budget))
         return false;
     rt->zct_limit = n + 1024;
