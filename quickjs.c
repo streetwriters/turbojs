@@ -1526,6 +1526,7 @@ struct JSRuntime {
     struct {
         uint32_t lim, made, surv, seen, base, wait, next_wait;
         uint8_t trial;
+        uint32_t young;     /* how many the last collection of the nursery made old */
     } drc_pace;
     bool writes_object; /* JS_WriteObject needs the program of every function that it comes to */
     /* Used only during a collection, so at the end, away from the fields the program uses. */
@@ -8923,13 +8924,14 @@ static inline JSShapeProperty *get_shape_prop(JSShape *sh);
 #define JS_DRC_LIM_LONG 65536
 #define JS_DRC_LIM_PIECES 131072 /* while the collector works in pieces: looking at each of what is parked takes time in one stop */
 #define JS_DRC_LIM_ONE 8192      /* and otherwise: more of them fall out of the caches */
-#define JS_DRC_PARKED_SHARE 24     /* one that waits counts as so many bytes of the nursery's room: js_drc_early */
-#define JS_DRC_LIM_FEW 4096       /* so many wait at least: js_drc_early */
+#define JS_DRC_LIM_FEW 4096       /* so many wait at least */
+#define JS_DRC_YOUNG 32          /* making one object old costs as much as so many that wait and fall out of the caches: js_drc_early */
 #define JS_DRC_LIM_LOOK 8       /* collections that are looked at together */
 static void drc_pace_look(JSRuntime *rt, uint32_t made, uint32_t surv)
 {
     uint32_t rate;
 
+    rt->drc_pace.young = surv;
     rt->drc_pace.made += made;
     rt->drc_pace.surv += surv;
     if (++rt->drc_pace.seen < JS_DRC_LIM_LOOK || rt->drc_pace.made < 1024)
@@ -21814,15 +21816,15 @@ static void js_drc_rearm_malloc_mark(JSRuntime *rt)
     if (JS_RELAXED_LOAD(y_norec_g)) rt->drc_malloc_mark = (size_t)-1;
 }
 
-/* Whether a reconcile that only the count of what is parked asks for can wait until the nursery is full, when the work is done in pieces: it empties the
-   nursery, and what had no time to die there is made old, counted, and freed one by one. How much memory may wait is bounded by drc_malloc_mark. Where much is
-   parked for the room of the nursery, most was made old at once: it is freed while it is in the caches, and its memory is used again. */
+/* Whether a reconcile that only the count of what is parked asks for can wait until the nursery is full: it empties the nursery, and what had no time
+   to die there is made old, counted, and freed one by one. Where the last one made few old that costs less than the wait, in which what is parked falls
+   out of the caches. How much memory may wait is bounded by drc_malloc_mark. */
 static no_inline bool js_drc_early(JSRuntime *rt)
 {
     uint32_t n = rt->zct_len + rt->zct_nobj;
 
     if (!(rt->gcp.on || rt->gco.on) || rt->nursery == NULL || rt->zct_limit == 0 || n > (rt->gcp.on ? JS_DRC_LIM_PIECES : JS_DRC_LIM_ONE) || rt->malloc_state.malloc_size >= rt->drc_malloc_mark ||
-        (n >= JS_DRC_LIM_FEW && (uint64_t)n * JS_DRC_PARKED_SHARE >= rt->nursery->budget))
+        (uint64_t)rt->drc_pace.young * JS_DRC_YOUNG <= n)
         return false;
     rt->zct_limit = n + 1024;
     return true;
