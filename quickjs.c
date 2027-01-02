@@ -274,6 +274,7 @@ static void js_closcyc_resolve(JSRuntime *rt);
 #endif
 
 #if defined(__APPLE__)
+#include <TargetConditionals.h>
 #define MALLOC_OVERHEAD  0
 #else
 #define MALLOC_OVERHEAD  8
@@ -582,7 +583,7 @@ typedef struct JSMallocState {
 #endif
 #endif
 /* An object takes 16 bytes and its properties, the header of its block included, where the two below are on:
-   it names its shape by 32 bits: shapes lie in an area of their own in the lower 4 GB (quickjs-shapemem.inc); and its flags take 32 bits: its class is that
+   it names its shape by 32 bits: shapes lie in an area of their own in the lower 4 GB, on macOS in the 4 GB from Y_BASE (quickjs-shapemem.inc); and its flags take 32 bits: its class is that
    of its shape, and the room for properties follows from the size of its block. With AddressSanitizer a block does not know its size. Hosts of QJS_EMBED have to
    know the layout: their build says it. */
 #ifndef QJS_HEAD8
@@ -591,7 +592,7 @@ typedef struct JSMallocState {
 #ifndef QJS_SHAPE32
 #if QJS_HEAD8
 #define QJS_SHAPE32 1
-#elif defined(__linux__) && UINTPTR_MAX > UINT32_MAX && !QJS_EMBED && !defined(__SANITIZE_ADDRESS__) && !defined(FORCE_GC_AT_MALLOC)
+#elif (defined(__linux__) || (defined(__APPLE__) && TARGET_OS_OSX)) && UINTPTR_MAX > UINT32_MAX && !QJS_EMBED && !defined(__SANITIZE_ADDRESS__) && !defined(FORCE_GC_AT_MALLOC)
 #define QJS_SHAPE32 1
 #else
 #define QJS_SHAPE32 0
@@ -615,6 +616,22 @@ typedef struct JSMallocState {
 #endif
 #if QJS_FIELD4 && (!QJS_SMALL_HEAD || !defined(__linux__) || UINTPTR_MAX <= UINT32_MAX || defined(__SANITIZE_ADDRESS__))
 #error "QJS_FIELD4 needs QJS_SMALL_HEAD and a 64-bit Linux, and does not go with AddressSanitizer"
+#endif
+/* Where the nursery lies. */
+#if QJS_FIELD4
+#define Y_BASE 0x40000000ull
+#elif defined(__APPLE__) && defined(__aarch64__)
+#define Y_BASE 0x8000000000ull      /* Apple's systems keep 0x1000000000 to 0x7000000000 for themselves */
+#elif defined(__aarch64__)
+#define Y_BASE 0x4000000000ull      /* many arm64 kernels, those of most Android phones among them, give a process addresses of 39 bits */
+#else
+#define Y_BASE 0x400000000000ull
+#endif
+/* What the 32 bits that an object has for its shape are added to. A program of Apple's has nothing below 4 GB. */
+#if QJS_SHAPE32 && defined(__APPLE__)
+#define JS_SHAPE_BASE Y_BASE
+#else
+#define JS_SHAPE_BASE 0ull
 #endif
 #define JS_ARENA_ALIGN             8
 #define JS_ARENA_SIZE              4096
@@ -3963,7 +3980,7 @@ struct JSObject {
 #define JS_SHAPE(p) ((JSShape *)(uintptr_t)(js_head(p)->word & JS_HEAD_SHAPE))
 #define JS_SET_SHAPE(p, v) (js_head(p)->word = (js_head(p)->word & ~JS_HEAD_SHAPE) | (uint32_t)(uintptr_t)(v))
 #elif QJS_SHAPE32
-#define JS_SHAPE(p) ((JSShape *)(uintptr_t)(p)->shape_)
+#define JS_SHAPE(p) ((JSShape *)(uintptr_t)(JS_SHAPE_BASE | (p)->shape_))
 #define JS_SET_SHAPE(p, v) ((p)->shape_ = (uint32_t)(uintptr_t)(v))
 #else
 #define JS_SHAPE(p) ((p)->shape_)
@@ -5523,16 +5540,6 @@ __attribute__((destructor)) static void spl_cnt_dump(void){ static const char *n
 #define SPL_K(k) (g_spl_k[k]++)
 #else
 #define SPL_K(k) ((void)0)
-#endif
-/* Where the nursery lies. */
-#if QJS_FIELD4
-#define Y_BASE 0x40000000ull
-#elif defined(__APPLE__) && defined(__aarch64__)
-#define Y_BASE 0x8000000000ull      /* Apple's systems keep 0x1000000000 to 0x7000000000 for themselves */
-#elif defined(__aarch64__)
-#define Y_BASE 0x4000000000ull      /* many arm64 kernels, those of most Android phones among them, give a process addresses of 39 bits */
-#else
-#define Y_BASE 0x400000000000ull
 #endif
 #if defined(Y_OFF) || UINTPTR_MAX == UINT32_MAX
 #define Y_REG(p) 0

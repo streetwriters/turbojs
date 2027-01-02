@@ -13,13 +13,22 @@
 /* ---- shapes ---- */
 
 #define OB_SHAPE_SIZE (lay->shape32 ? JSZ_32 : JSZ_64)
-static inline void ob_shape(L *l, int d, int o)
+/* What the object has of its shape's address, for cmp_shape */
+static inline void ob_shape_word(L *l, int d, int o)
 {
     OB(l);
 
     ja_ld(A, OB_SHAPE_SIZE, d, o, lay->off_shape);
     if (lay->one_head)
         ja_opi(A, JA_AND, 0, d, d, (int32_t)lay->shape_mask);
+}
+static inline void ob_shape(L *l, int d, int o)
+{
+    OB(l);
+
+    ob_shape_word(l, d, o);
+    if (lay->shape_bit != 0)
+        ja_setbit(A, d, lay->shape_bit);
 }
 /* Of an object without any of the flags. Takes the first scratch register. */
 static void ob_set_shape(L *l, int o, uint64_t sh)
@@ -29,7 +38,7 @@ static void ob_set_shape(L *l, int o, uint64_t sh)
     if (lay->one_head) {
         ja_movi(A, JR_S0, (uint32_t)sh | 0x80000000u);      /* JS_HEAD_OBJECT */
     } else {
-        load_const(l, JR_S0, sh, 1);
+        load_const(l, JR_S0, lay->shape32 && !A->link ? (uint32_t)sh : sh, 1);
     }
     ja_st(A, OB_SHAPE_SIZE, JR_S0, o, lay->off_shape);
 }
@@ -42,7 +51,7 @@ static void ob_shape_is(L *l, int o, const void *sh)
     OB(l);
     if (lay->one_head) {
         /* another shape is as likely as this one: no jump is saved by looking at the whole word first */
-        ob_shape(l, JR_S0, o);
+        ob_shape_word(l, JR_S0, o);
 #if JJ_X64
         if (!l->g->in->link) {
             ja_cmpi(A, 0, JR_S0, (int32_t)(uint32_t)(uintptr_t)sh);
@@ -63,7 +72,7 @@ static void ob_shape_is(L *l, int o, const void *sh)
     else
         ja_cmpm64(A, JR_S1, o, lay->off_shape);
 #else
-    ja_ld(A, OB_SHAPE_SIZE, JR_S0, o, lay->off_shape);
+    ob_shape_word(l, JR_S0, o);
     cmp_shape(l, JR_S0, sh);
 #endif
 }
@@ -219,7 +228,7 @@ static void ob_has_length(L *l, int o)
     if (lay->small_head) {
         /* the lowest bit of the place of the properties says that they are not inside */
         ja_ld(A, JSZ_16, JR_S1, o, lay->off_flags);
-        ja_ld(A, JSZ_32, JR_S0, o, lay->off_shape);
+        ob_shape(l, JR_S0, o);
         ja_ld(A, JSZ_16, JR_S0, JR_S0, lay->off_shape_at);
         ja_opi(A, JA_AND, 0, JR_S1, JR_S1, OB_IS_ARRAY);
         ja_opi(A, JA_AND, 0, JR_S0, JR_S0, 1);

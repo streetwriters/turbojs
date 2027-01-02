@@ -4665,15 +4665,20 @@ static void cmp_const(L *l, int r, uint64_t v, int kind)
     load_const(l, JR_S1, v, kind);
     ja_cmp(&l->A, 1, r, JR_S1);
 }
-/* The same with the address of a shape: code for another process has it from its table, however small it is. */
+/* The same with the address of a shape, for what ob_shape_word gave: code for another process has it from its table, however small it is. */
 static void cmp_shape(L *l, int r, const void *sh)
 {
+    const int wide = !l->lay->shape32;
+
     if (!l->A.link) {
-        cmp_const(l, r, (uint64_t)(uintptr_t)sh, K_VALUE);
+        if (wide)
+            cmp_const(l, r, (uint64_t)(uintptr_t)sh, K_VALUE);
+        else
+            ja_cmpi(&l->A, 0, r, (int32_t)(uint32_t)(uintptr_t)sh);
         return;
     }
     load_const(l, JR_S1, (uint64_t)(uintptr_t)sh, 1);
-    ja_cmp(&l->A, 1, r, JR_S1);
+    ja_cmp(&l->A, wide, r, JR_S1);
 }
 
 /* Compare node `n`, which is in register `a`, with a constant value. The word of an object is its value. */
@@ -5490,7 +5495,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
         break;
     case J_CHECK_SHAPES:
         a = gp(l, x->in[0], JR_S0);
-        ob_shape(l, JR_S0, a);
+        ob_shape_word(l, JR_S0, a);
         ok = ja_label(A);
         for (k = 0; k < (int)(x->aux & 15); k++) {
             cmp_shape(l, JR_S0, l->g->in->shapes[l->g->shlist.v[(x->aux >> 4) + (uint32_t)k]].sh);
@@ -6671,7 +6676,7 @@ static void emit_node(L *l, uint32_t n, uint32_t nextb)
             uint32_t hit = ja_label(A);
 
             a = gp(l, x->in[0], JR_S0);
-            ob_shape(l, JR_S0, a);
+            ob_shape_word(l, JR_S0, a);
             for (k = 0; k < (int)(x->aux & 15); k++) {
                 cmp_shape(l, JR_S0, l->g->in->shapes[l->g->shlist.v[(x->aux >> 4) + (uint32_t)k]].sh);
                 if (k + 1 < (int)(x->aux & 15))
@@ -7713,7 +7718,7 @@ body:
         const int d = f->o == JR_S0 ? JR_S1 : JR_S0;
 
         ja_bind(A, f->in);
-        ob_shape(l, d, f->o);
+        ob_shape_word(l, d, f->o);
         ja_cmpi(A, 0, d, (int32_t)(uint32_t)(uintptr_t)f->sh);
         ja_jcc(A, JCC_EQ, f->back);
         ja_jmp(A, f->exit < k && exit_of[f->exit] != 0 ? exit_for(l, l->exits.v[exit_of[f->exit] - 1]) : f->exit);

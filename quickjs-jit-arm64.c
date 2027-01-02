@@ -296,6 +296,11 @@ void ja_cmp(JAsm *A, int w, int a, int b)
         w4(A, (w ? 0xeb000000u : 0x6b000000u) | (uint32_t)b << 16 | (uint32_t)a << 5 | ZR);
 }
 
+void ja_setbit(JAsm *A, int d, int bit)
+{
+    w4(A, 0xb2400000u | (uint32_t)((64 - bit) & 63) << 16 | (uint32_t)d << 5 | (uint32_t)d);        /* orr */
+}
+
 void ja_cmpi(JAsm *A, int w, int a, int32_t v)
 {
     uint32_t enc;

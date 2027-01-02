@@ -122,6 +122,7 @@ void ja_op(JAsm *A, int op, int w, int d, int a, int b);     /* w: 64 bits. Shif
 void ja_sti(JAsm *A, int base, int32_t off, int32_t v);     /* 64 bits */
 #endif
 void ja_opi(JAsm *A, int op, int w, int d, int a, int32_t v);
+void ja_setbit(JAsm *A, int d, int bit);        /* of 64 */
 enum { JB_CLZ, JB_SWAP };
 void ja_bits(JAsm *A, int op, int w, int d, int a);         /* the zero bits at the top (32 bits only), the bytes in the other order; may use both scratch registers, S1 not for the order */
 void ja_single(JAsm *A, int to, int g, int f);              /* the bits of a float in a general register to a double, or back (1); may use JF_S0 */

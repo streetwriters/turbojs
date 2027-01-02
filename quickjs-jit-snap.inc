@@ -90,6 +90,8 @@ static int js_jit_layout(JSRuntime *rt, JJLayout *l, JJDec *dec)
 #else
     l->off_shape = offsetof(JSObject, shape_);
     l->shape32 = sizeof(((JSObject *)0)->shape_) == 4;
+    static_assert((JS_SHAPE_BASE & (JS_SHAPE_BASE - 1)) == 0, "one bit");
+    l->shape_bit = JS_SHAPE_BASE != 0 ? ctz64(JS_SHAPE_BASE | (uint64_t)1 << 63) : 0;
     l->small_head = QJS_SMALL_HEAD;
 #if QJS_SMALL_HEAD
     l->off_class = offsetof(JSShape, class_id);

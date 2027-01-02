@@ -28,6 +28,7 @@ typedef struct GCWThing {
     uint32_t dead;              /* so many of the dead members have it */
     uint32_t n, at;             /* of a shape: its properties, and where an object has them */
     uint32_t kinds;             /* and where w->kind has their flags, UINT32_MAX: each is a value */
+    uint16_t class_id;
     bool code, bad;
 } GCWThing;
 typedef struct GCWPart { void *p; uint64_t print; uint32_t bytes, member; } GCWPart;     /* memory beside that of the object */
@@ -189,6 +190,10 @@ static inline bool gcw_can(const JSGCWorker *w, const void *p, size_t bytes)
         return false;
     if (Y_REG(p))
         return (a & 0xffff) + bytes <= 65536;
+#if QJS_SHAPE32
+    if (a >= (uintptr_t)js_shape_mem.base && a < (uintptr_t)js_shape_mem.end)
+        return bytes <= (uintptr_t)js_shape_mem.end - a;
+#endif
     if ((a & (JS_REGION_SIZE - 1)) + bytes > JS_REGION_SIZE)
         return false;
     for (i = gcw_hash(key, w->map_cap); w->map[i] != 0; i = (i + 1) & (w->map_cap - 1))
@@ -260,6 +265,7 @@ static uint32_t gcw_thing(JSGCWorker *w, void *p, bool code)
 
         t->n = (uint32_t)__atomic_load_n(&sh->prop_count, __ATOMIC_RELAXED);
         t->at = __atomic_load_n(&sh->props_at, __ATOMIC_RELAXED);
+        t->class_id = __atomic_load_n(&sh->class_id, __ATOMIC_RELAXED);
         if (t->n > GCO_BIG || !gcw_can(w, p, sizeof(JSShape) + (size_t)t->n * sizeof(JSShapeProperty)) || !GCW_TABLE(w, kind, (size_t)w->kind_n + t->n))
             return 0;
         t->print = gcw_shape_print(sh, t->n, t->at, w->kind + w->kind_n, &plain);
@@ -317,7 +323,7 @@ static bool gcw_visit(JSGCWorker *w, const JSObject *o, JSObject *p, uint32_t st
     }
     if (JS_GC_TYPE(o) != JS_GC_OBJ_TYPE_JS_OBJECT || JO_T(o)->has_weak_ref || JO_T(o)->free_mark || JS_RC_STAYS(o) || (w->shape[k] = gcw_thing(w, JS_SHAPE(o), false)) == 0)
         return false;
-    class_id = JS_CLASS(o);
+    class_id = QJS_SMALL_HEAD ? w->thing[w->shape[k]].class_id : JS_CLASS(o);
     if (class_id != JS_CLASS_OBJECT && class_id != JS_CLASS_ARRAY && class_id != JS_CLASS_BYTECODE_FUNCTION)
         return false;
     if (class_id == JS_CLASS_BYTECODE_FUNCTION && (w->code[k] = gcw_thing(w, o->u.func.function_bytecode, true)) == 0)
@@ -706,7 +712,7 @@ static inline bool gcw_thing_same(GCWThing *t)
 {
     if (t->code)
         return ((JSFunctionBytecode *)t->p)->closure_var_count == (int)t->n;
-    return ((JSShape *)t->p)->prop_count == (int)t->n && ((JSShape *)t->p)->props_at == t->at && gcw_shape_print(t->p, t->n, t->at, NULL, NULL) == t->print;
+    return ((JSShape *)t->p)->prop_count == (int)t->n && ((JSShape *)t->p)->props_at == t->at && ((JSShape *)t->p)->class_id == t->class_id && gcw_shape_print(t->p, t->n, t->at, NULL, NULL) == t->print;
 }
 /* Whether all that seemed dead is what the worker has read; what is not is noted as alive. */
 static no_inline bool gcw_check(JSGCWorker *w)

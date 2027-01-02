@@ -685,6 +685,15 @@ void ja_opi(JAsm *A, int op, int w, int d, int a, int32_t v)
     }
 }
 
+void ja_setbit(JAsm *A, int d, int bit)
+{
+    rex(A, 1, 0, 0, d, 0);
+    b1(A, 0x0f);
+    b1(A, 0xba);
+    modrm(A, 3, 5, d);                  /* bts */
+    b1(A, bit);
+}
+
 void ja_neg(JAsm *A, int d, int a)
 {
     ja_mov32(A, d, a);
