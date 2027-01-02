@@ -884,7 +884,7 @@ static void gco_in_reconcile(JSRuntime *rt)
     int age;
 
     gco_close(rt);
-    if (!gcp_able(rt) || rt->gcp.ending)
+    if (!gco_able(rt) || rt->gcp.ending)
         return;
     for (age = 0; age < GCO_AGES; ) {
         if ((behind = gco_behind(rt, age)) == 0) {
@@ -896,7 +896,7 @@ static void gco_in_reconcile(JSRuntime *rt)
             gco_skip(rt, 0);
             continue;
         }
-        if (whole ? js_cycles() >= own : gcp_over(rt)) {
+        if (rt->gcp.on && (whole ? js_cycles() >= own : gcp_over(rt))) {
             /* the reconcile itself has taken the time: once in a row it can wait */
             if (looked == 0 && behind < much && !rt->gco.waited && !whole) {
                 rt->gco.waited = true;

@@ -379,6 +379,16 @@ static bool gcp_able(JSRuntime *rt)
     return rt->gcp.on;
 }
 
+/* Whether garbage is looked for by age here, for which the same holds. */
+static bool gco_able(JSRuntime *rt)
+{
+#if JS_WASM_OBJS
+    if (js_wasm_has_objs(rt))
+        return false;
+#endif
+    return rt->gco.on && !rt->gc_deferred;
+}
+
 /* A round is over: a search or a walk, and the freeing of what it found; `now` is in use, of which `alive` lives, and `before` was when it began. A program
    that makes garbage in cycles faster than it is found and freed uses more and more memory. That is let be for long, for the stop that ends it is long as well:
    only when three rounds in a row left more than there was before, and that is eight times what lives, all is collected in one stop, at the end of the next
@@ -1463,7 +1473,7 @@ int JS_SetGCPieces(JSRuntime *rt, int us)
     }
     if (!rt->gcp.on) {
         rt->gcp.on = true;
-        gco_begin(rt);
+        gco_whole(rt);
     }
     rt->gcp.leaving = false;
     rt->gcp.slice = (uint64_t)us * 3000;
@@ -1480,7 +1490,8 @@ static bool gcp_leave_now(JSRuntime *rt)
     if (likely(!rt->gcp.leaving) || rt->gcp.phase != GCP_IDLE || gcp_busy(rt) || rt->gcp.hold_n != 0 || rt->gcp.fell)
         return false;
     rt->gcp.on = rt->gcp.leaving = rt->gcp.more = false;
-    gco_end(rt);
+    gco_whole(rt);
+    rt->gcp.slice = GCO_SLICE;
     /* The pace was that of the searches in pieces. The next collection looks at everything, for what they had not come to is not among the new objects any more,
        and it is due when the heap has grown by an eighth. */
     size_t size = rt->malloc_state.malloc_size;

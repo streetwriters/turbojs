@@ -4699,6 +4699,9 @@ static void gco_close(JSRuntime *rt);
 static void gco_begin(JSRuntime *rt);
 static void gco_end(JSRuntime *rt);
 static void gco_stats(JSRuntime *rt);
+static bool gco_able(JSRuntime *rt);
+static void gco_in_reconcile(JSRuntime *rt);
+#define GCO_SLICE ((uint64_t)6000000)   /* cycles for the looks of a reconcile, where no host has said how long a stop may be */
 static void gco_note_stop(JSRuntime *rt, uint64_t t);
 static void gcp_later(JSRuntime *rt, JSGCObjectHeader *p);
 static void gcp_late_free(JSRuntime *rt);
@@ -4798,15 +4801,21 @@ static inline size_t gcp_debt(JSRuntime *rt)
 /* The same in eighths of the heap. The higher, the sooner the next piece comes (gcp_poll), and the longer it may be: so the program is held up the more the less the
    freeing keeps up with it, whatever the reason, and what waits has an end on a slow machine as well. */
 static inline size_t gcp_behind(JSRuntime *rt) { return gcp_debt(rt) / (rt->gcp.clean / 8 + ((size_t)2 << 20)); }
-/* When all that outlives the nursery is counted. A part of the debt is asked for each time, as what one stop had no time for is not to be forgotten by the next.
+/* When all that outlives the nursery is counted: so much was made old since the last reconcile. */
+static void gco_count_made(JSRuntime *rt)
+{
+    size_t old = js_old_size(rt);
+
+    rt->gco.fresh = old > rt->gcp.size_last ? old - rt->gcp.size_last : 0;
+    rt->gco.made += rt->gco.fresh;
+}
+/* A part of the debt is asked for each time, as what one stop had no time for is not to be forgotten by the next.
    The end is there because one large block that the program made and keeps is no reason for a long stop. */
 #define GCP_FREE_MORE 6000000   /* cycles, up to four times */
 static void gcp_set_goal(JSRuntime *rt)
 {
-    size_t now = rt->malloc_state.malloc_size, old = js_old_size(rt), more = old > rt->gcp.size_last ? old - rt->gcp.size_last : 0, work;
+    size_t now = rt->malloc_state.malloc_size, more = rt->gco.fresh, work;
 
-    rt->gco.made += more;
-    rt->gco.fresh = more;
     work = 2 * more + gcp_debt(rt) / 4;
     rt->gcp.goal = now > work ? now - work : 0;
     rt->gcp.free_end = rt->gcp.deadline + (uint64_t)GCP_FREE_MORE * min_int64(1 + gcp_behind(rt) / 4, 4);
@@ -7992,6 +8001,10 @@ static JSRuntime *js_new_runtime(const JSMallocFunctions *mf, void *opaque, cons
         gcp_check_on = 1;
     if (!gcp_small && js_env("QJS_GC_SMALL"))   /* once: the thread of another runtime may read it */
         gcp_small = true;
+#if QJS_DRC
+    rt->gcp.slice = GCO_SLICE;
+    gco_begin(rt);
+#endif
     if (js_env("QJS_GC_PIECES"))
         JS_SetGCPieces(rt, atoi(js_env("QJS_GC_PIECES")));
 #if QJS_REGVM
@@ -10417,7 +10430,7 @@ void JS_FreeRuntime(JSRuntime *rt)
 
     /* Nothing is live on the machine stack any more: a stale word in a frame slot must not pin an object (and its cycle) through the collection below. */
     rt->ss_final = true;
-    if (js_env("QJS_GC_STATS") && rt->gcp.on)
+    if (js_env("QJS_GC_STATS"))
         gco_stats(rt);
     rt->gcp.leaving = true;             /* no search begins any more */
     gcp_finish(rt);
@@ -21528,6 +21541,7 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
     uint64_t dead_t = js_cycles();
     rt->gco.st_look_t = 0;
     rt->gco.st_dead_n = rt->zpark_len;
+    gco_count_made(rt);
     if (rt->gcp.on) {               /* at least half a piece is left for what is freed below */
         uint64_t t = js_cycles() + rt->gcp.slice / 2;
 
@@ -21669,6 +21683,9 @@ static void js_drc_reconcile_locked(JSRuntime *rt)
         rt->gco.st_dead_all += rt->gco.st_dead_t;
         rt->gco.st_dead_nall += rt->gco.st_dead_n;
         gcp_in_reconcile(rt);
+    } else if (gco_able(rt)) {
+        rt->drc_in_reconcile = 0;
+        gco_in_reconcile(rt);
     }
     rt->drc_in_reconcile = 0;
 }
@@ -21723,10 +21740,10 @@ static void js_drc_reconcile_for(JSRuntime *rt, uint64_t cycles)
     rt->zct_limit = 0;
 #endif
     js_drc_rearm_malloc_mark(rt);
+    rt->gcp.size_last = js_old_size(rt);
     if (rt->gcp.on) {
         gco_note_stop(rt, js_cycles() - c0);
         rt->gcp.last = rt->gcp.rec_t = js_cycles();
-        rt->gcp.size_last = js_old_size(rt);
         if (!gcp_busy(rt) || rt->gcp.clean == 0 || rt->gcp.size_last < rt->gcp.clean)
             rt->gcp.clean = rt->gcp.size_last;
     }
@@ -23020,7 +23037,6 @@ static void gc_free_cycles(JSRuntime *rt)
         ;
 }
 
-static void gco_in_reconcile(JSRuntime *rt);
 #include "quickjs-gcpiece.inc"
 #include "quickjs-gcage.inc"
 #ifdef QJS_GC_TRACE
@@ -23836,6 +23852,21 @@ static no_inline void js_gc_in_one(JSRuntime *rt)
 #include "quickjs-mem-target.inc"
 #include "quickjs-large.inc"
 
+#if QJS_DRC
+/* Every reconcile looks at the cohorts that are due, so a young collection has nothing to do: the next request comes after as much growth as after one. */
+static void js_gc_by_age(JSRuntime *rt)
+{
+    size_t size = rt->malloc_state.malloc_size;
+
+    rt->gc_pending = false;
+    if (js_gc_full_due(rt))
+        rt->gc_need_full = true;
+    js_gc_rearm_pace(rt, size, size);
+}
+#else
+#define js_gc_by_age(rt) ((void)0)
+#endif
+
 /* The collection at a safepoint, with the registers pinned and the parked values drained by the caller (js_drc_reconcile). */
 static void js_gc_auto_pinned(JSRuntime *rt)
 {
@@ -23852,6 +23883,10 @@ static void js_gc_auto_pinned(JSRuntime *rt)
         rt->gc_pending = false;
         rt->malloc_gc_threshold = size + max_int64(size >> 3, rt->mem.step);
         js_gc_near_limit(rt, size);
+        return;
+    }
+    if (young && gco_able(rt)) {
+        js_gc_by_age(rt);
         return;
     }
     gc_stat_init();
@@ -23884,6 +23919,11 @@ static void js_gc_auto(JSRuntime *rt)
     young = js_gc_pick_young(rt);
     if (!young) {
         js_run_gc(rt, false);
+        return;
+    }
+    if (gco_able(rt)) {
+        js_drc_reconcile(rt);
+        js_gc_by_age(rt);
         return;
     }
     rt->gc_young_streak++;
