@@ -8916,6 +8916,7 @@ static inline JSShapeProperty *get_shape_prop(JSShape *sh);
    cache misses, so without that effect the count goes back. */
 #define JS_DRC_LIM_LONG 65536
 #define JS_DRC_LIM_PIECES 131072 /* while the collector works in pieces: looking at each of what is parked takes time in one stop */
+#define JS_DRC_LIM_ONE 8192      /* and otherwise: more of them fall out of the caches */
 #define JS_DRC_PARKED_SHARE 24     /* one that waits counts as so many bytes of the nursery's room: js_drc_early */
 #define JS_DRC_LIM_FEW 4096       /* so many wait at least: js_drc_early */
 #define JS_DRC_LIM_LOOK 8       /* collections that are looked at together */
@@ -21812,7 +21813,7 @@ static no_inline bool js_drc_early(JSRuntime *rt)
 {
     uint32_t n = rt->zct_len + rt->zct_nobj;
 
-    if (!(rt->gcp.on || rt->gco.on) || rt->nursery == NULL || rt->zct_limit == 0 || n > JS_DRC_LIM_PIECES || rt->malloc_state.malloc_size >= rt->drc_malloc_mark ||
+    if (!(rt->gcp.on || rt->gco.on) || rt->nursery == NULL || rt->zct_limit == 0 || n > (rt->gcp.on ? JS_DRC_LIM_PIECES : JS_DRC_LIM_ONE) || rt->malloc_state.malloc_size >= rt->drc_malloc_mark ||
         (n >= JS_DRC_LIM_FEW && (uint64_t)n * JS_DRC_PARKED_SHARE >= rt->nursery->budget))
         return false;
     rt->zct_limit = n + 1024;

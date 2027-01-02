@@ -14,7 +14,7 @@
 #define GCO_AGE_MIN ((size_t)(gcp_small ? 0 : 1024) << 10)       /* so much has to be made old after it before it is looked at: this, */
 #define GCO_AGE_MAX ((size_t)64 << 20)      /* at most this, and never more than half of what lives */
 #define GCO_PASS    3               /* where all that was made old lives, one cohort in four is looked at to see whether that is still so, */
-#define GCO_PASS_MOST 15        /* and one in 16 while neither the second look nor the last search of the whole heap finds garbage */
+#define GCO_PASS_MOST 255       /* and one in 256 at last while neither the second look nor the last search of the whole heap finds garbage */
 #define GCO_OLDER   4               /* and so many times that for the second time */
 #define GCO_MUCH    ((size_t)16 << 20)      /* so much may wait to be looked at while there is no time, or a quarter of what is in use */
 #define GCO_MAX_MIN 2000            /* one stop looks at so many objects at least */
@@ -670,9 +670,7 @@ static void gco_look(JSRuntime *rt, int age)
         gco_dead(rt, dead, other);
     for (i = 0; i < rt->gco.box_n; i++)
         rt->gco.at[rt->gco.box[i]].first = 0;
-    if (seen == 0)
-        return;
-    n = seen;
+    n = seen;                           /* none: all died before, and the next cohorts may be passed over as where no garbage was found */
     live = n - dead;
     rt->gco.st_n[age]++;
     rt->gco.st_seen[age] += n;
